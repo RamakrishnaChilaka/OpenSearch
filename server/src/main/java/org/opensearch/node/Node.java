@@ -294,6 +294,8 @@ import org.opensearch.snapshots.SnapshotShardsService;
 import org.opensearch.snapshots.SnapshotsInfoService;
 import org.opensearch.snapshots.SnapshotsService;
 import org.opensearch.storage.common.tiering.TieringUtils;
+import org.opensearch.storage.demotion.FileCacheDemotionController;
+import org.opensearch.storage.demotion.FullFileDemotionSettings;
 import org.opensearch.storage.directory.TieredDataFormatAwareStoreDirectoryFactory;
 import org.opensearch.storage.directory.TieredDirectoryFactory;
 import org.opensearch.storage.metrics.TierActionMetrics;
@@ -999,12 +1001,25 @@ public class Node implements Closeable {
             // Initialize tiered storage prefetch settings
             final TieredStoragePrefetchSettings tieredStoragePrefetchSettings;
             final Supplier<TieredStoragePrefetchSettings> tieredStoragePrefetchSettingsSupplier;
+            final FileCacheDemotionController fullFileDemotionController;
             if (FeatureFlags.isEnabled(FeatureFlags.WRITABLE_WARM_INDEX_EXPERIMENTAL_FLAG)) {
                 tieredStoragePrefetchSettings = new TieredStoragePrefetchSettings(clusterService.getClusterSettings());
                 tieredStoragePrefetchSettingsSupplier = () -> tieredStoragePrefetchSettings;
+                final FileCache fileCache = fileCache();
+                if (fileCache != null) {
+                    fullFileDemotionController = new FileCacheDemotionController(
+                        fileCache,
+                        threadPool,
+                        new FullFileDemotionSettings(clusterService.getClusterSettings())
+                    );
+                    resourcesToClose.add(fullFileDemotionController);
+                } else {
+                    fullFileDemotionController = null;
+                }
             } else {
                 tieredStoragePrefetchSettings = null;
                 tieredStoragePrefetchSettingsSupplier = () -> null;
+                fullFileDemotionController = null;
             }
 
             final Map<String, IndexStorePlugin.DirectoryFactory> builtInDirectoryFactories = IndexModule.createBuiltInDirectoryFactories(
@@ -1048,7 +1063,7 @@ public class Node implements Closeable {
             if (FeatureFlags.isEnabled(FeatureFlags.WRITABLE_WARM_INDEX_EXPERIMENTAL_FLAG)) {
                 compositeDirectoryFactories.put(
                     TieringUtils.TIERED_COMPOSITE_INDEX_TYPE,
-                    new TieredDirectoryFactory(tieredStoragePrefetchSettingsSupplier)
+                    new TieredDirectoryFactory(tieredStoragePrefetchSettingsSupplier, fullFileDemotionController)
                 );
             }
             final Map<String, org.opensearch.index.store.DataFormatAwareStoreDirectoryFactory> dataFormatAwareStoreDirectoryFactories =
@@ -1973,6 +1988,9 @@ public class Node implements Closeable {
                 pluginsService.getGuiceServiceClasses().stream().map(injector::getInstance).collect(Collectors.toList())
             );
             resourcesToClose.addAll(pluginLifecycleComponents);
+            if (fullFileDemotionController != null) {
+                pluginLifecycleComponents.add(fullFileDemotionController);
+            }
             resourcesToClose.add(injector.getInstance(PeerRecoverySourceService.class));
             this.pluginLifecycleComponents = Collections.unmodifiableList(pluginLifecycleComponents);
             DynamicActionRegistry dynamicActionRegistry = actionModule.getDynamicActionRegistry();

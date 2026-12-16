@@ -141,6 +141,22 @@ class LRUCache<K, V> implements RefCountedCache<K, V> {
     }
 
     @Override
+    public V getIfPresentAndIncRef(K key) {
+        Objects.requireNonNull(key);
+        lock.lock();
+        try {
+            Node<K, V> node = data.get(key);
+            if (node == null) {
+                return null;
+            }
+            incRef(key);
+            return node.value;
+        } finally {
+            lock.unlock();
+        }
+    }
+
+    @Override
     public V compute(K key, BiFunction<? super K, ? super V, ? extends V> remappingFunction) {
         Objects.requireNonNull(key);
         Objects.requireNonNull(remappingFunction);

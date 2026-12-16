@@ -31,6 +31,13 @@ public interface RefCountedCache<K, V> {
     V get(K key);
 
     /**
+     * Returns the value associated with {@code key} and increments its reference count, or
+     * {@code null} if there is no cached value for {@code key}. Unlike {@link #get(K)}, this records
+     * neither a cache hit nor a cache miss.
+     */
+    V getIfPresentAndIncRef(K key);
+
+    /**
      * Associates {@code value} with {@code key} in this cache. If the cache previously contained a
      * value associated with {@code key}, the old value is replaced by {@code value}.
      */

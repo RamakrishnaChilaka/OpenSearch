@@ -15,6 +15,7 @@ import org.opensearch.index.IndexSettings;
 import org.opensearch.index.shard.ShardPath;
 import org.opensearch.index.store.remote.filecache.FileCache;
 import org.opensearch.plugins.IndexStorePlugin;
+import org.opensearch.storage.demotion.FileCacheDemotionController;
 import org.opensearch.storage.prefetch.TieredStoragePrefetchSettings;
 import org.opensearch.threadpool.ThreadPool;
 
@@ -32,13 +33,27 @@ public class TieredDirectoryFactory implements IndexStorePlugin.CompositeDirecto
     private static final Logger logger = LogManager.getLogger(TieredDirectoryFactory.class);
 
     private final Supplier<TieredStoragePrefetchSettings> tieredStoragePrefetchSettingsSupplier;
+    private final FileCacheDemotionController demotionController;
 
     /**
      * Creates a new TieredDirectoryFactory.
      * @param tieredStoragePrefetchSettingsSupplier supplier for prefetch settings
      */
     public TieredDirectoryFactory(Supplier<TieredStoragePrefetchSettings> tieredStoragePrefetchSettingsSupplier) {
+        this(tieredStoragePrefetchSettingsSupplier, null);
+    }
+
+    /**
+     * Creates a new TieredDirectoryFactory.
+     * @param tieredStoragePrefetchSettingsSupplier supplier for prefetch settings
+     * @param demotionController node-scoped full-file demotion controller
+     */
+    public TieredDirectoryFactory(
+        Supplier<TieredStoragePrefetchSettings> tieredStoragePrefetchSettingsSupplier,
+        FileCacheDemotionController demotionController
+    ) {
         this.tieredStoragePrefetchSettingsSupplier = tieredStoragePrefetchSettingsSupplier;
+        this.demotionController = demotionController;
     }
 
     @Override
@@ -52,6 +67,13 @@ public class TieredDirectoryFactory implements IndexStorePlugin.CompositeDirecto
     ) throws IOException {
         logger.trace("Creating composite directory from TieredDirectoryFactory");
         Directory localDirectory = localDirectoryFactory.newDirectory(indexSettings, shardPath);
-        return new TieredDirectory(localDirectory, remoteDirectory, fileCache, threadPool, tieredStoragePrefetchSettingsSupplier);
+        return new TieredDirectory(
+            localDirectory,
+            remoteDirectory,
+            fileCache,
+            threadPool,
+            tieredStoragePrefetchSettingsSupplier,
+            demotionController
+        );
     }
 }

@@ -20,24 +20,34 @@ import java.lang.ref.Cleaner;
 
 /**
  * Wrapper around {@link SwitchableIndexInput} that uses a {@link java.lang.ref.Cleaner} to ensure resources are released.
+ * A wrapper returned directly from {@code Directory.openInput()} owns the Cleaner registration and FileCache reference
+ * for its clone tree. Each descendant keeps a direct reference to this owner, so the Cleaner cannot run while any
+ * descendant is in use.
  */
 public class SwitchableIndexInputWrapper extends FilterIndexInput implements RandomAccessInput {
 
     private final String resourceDescription;
     private final SwitchableIndexInput switchableIndexInput;
+    private final SwitchableIndexInputWrapper owner;
+    private final Cleaner.Cleanable cleanable;
     private static final Logger logger = LogManager.getLogger(SwitchableIndexInputWrapper.class);
     private static final Cleaner CLEANER = Cleaner.create(OpenSearchExecutors.daemonThreadFactory("index-input-cleaner"));
 
     public SwitchableIndexInputWrapper(String resourceDescription, SwitchableIndexInput in) {
+        this(resourceDescription, in, null);
+    }
+
+    private SwitchableIndexInputWrapper(String resourceDescription, SwitchableIndexInput in, SwitchableIndexInputWrapper owner) {
         super(resourceDescription, in);
         this.resourceDescription = resourceDescription;
         switchableIndexInput = in;
-        CLEANER.register(this, switchableIndexInput);
+        this.owner = owner == null ? this : owner;
+        cleanable = owner == null ? CLEANER.register(this, switchableIndexInput) : null;
     }
 
     @Override
     public IndexInput clone() {
-        return new SwitchableIndexInputWrapper("Cloned " + resourceDescription, switchableIndexInput.clone());
+        return new SwitchableIndexInputWrapper("Cloned " + resourceDescription, switchableIndexInput.clone(), owner);
     }
 
     @Override
@@ -69,13 +79,17 @@ public class SwitchableIndexInputWrapper extends FilterIndexInput implements Ran
     public IndexInput slice(String sliceDescription, long offset, long length) {
         return new SwitchableIndexInputWrapper(
             "Sliced " + resourceDescription,
-            switchableIndexInput.slice(sliceDescription, offset, length)
+            switchableIndexInput.slice(sliceDescription, offset, length),
+            owner
         );
     }
 
     @Override
     public void close() throws IOException {
         switchableIndexInput.close();
+        if (cleanable != null) {
+            cleanable.clean();
+        }
     }
 
     @Override

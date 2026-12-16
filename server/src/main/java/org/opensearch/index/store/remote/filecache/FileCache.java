@@ -104,6 +104,11 @@ public class FileCache implements RefCountedCache<Path, CachedIndexInput> {
         return theCache.get(filePath);
     }
 
+    @Override
+    public CachedIndexInput getIfPresentAndIncRef(Path filePath) {
+        return theCache.getIfPresentAndIncRef(filePath);
+    }
+
     /**
      * Given a file path, remove the file from cache.
      * Even if the file is pinned or it's still in use, the reclaim

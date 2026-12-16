@@ -32,6 +32,7 @@
 
 package org.opensearch.index.engine;
 
+import com.carrotsearch.randomizedtesting.annotations.ThreadLeakFilters;
 import com.carrotsearch.randomizedtesting.generators.RandomNumbers;
 
 import org.apache.logging.log4j.Level;
@@ -83,6 +84,7 @@ import org.apache.lucene.search.TopDocs;
 import org.apache.lucene.search.TotalHitCountCollector;
 import org.apache.lucene.store.AlreadyClosedException;
 import org.apache.lucene.store.Directory;
+import org.apache.lucene.store.FSDirectory;
 import org.apache.lucene.store.IOContext;
 import org.apache.lucene.store.IndexOutput;
 import org.apache.lucene.store.Lock;
@@ -135,6 +137,7 @@ import org.opensearch.core.indices.breaker.NoneCircuitBreakerService;
 import org.opensearch.core.xcontent.MediaTypeRegistry;
 import org.opensearch.core.xcontent.XContentBuilder;
 import org.opensearch.index.CriteriaBasedMergePolicy;
+import org.opensearch.index.IndexModule;
 import org.opensearch.index.IndexSettings;
 import org.opensearch.index.VersionType;
 import org.opensearch.index.codec.CodecService;
@@ -160,7 +163,13 @@ import org.opensearch.index.seqno.SeqNoStats;
 import org.opensearch.index.seqno.SequenceNumbers;
 import org.opensearch.index.shard.IndexShard;
 import org.opensearch.index.shard.ShardUtils;
+import org.opensearch.index.store.RemoteDirectory;
+import org.opensearch.index.store.RemoteSegmentStoreDirectory;
 import org.opensearch.index.store.Store;
+import org.opensearch.index.store.lockmanager.RemoteStoreMetadataLockManager;
+import org.opensearch.index.store.remote.file.CleanerDaemonThreadLeakFilter;
+import org.opensearch.index.store.remote.filecache.FileCache;
+import org.opensearch.index.store.remote.filecache.FileCacheFactory;
 import org.opensearch.index.translog.DefaultTranslogDeletionPolicy;
 import org.opensearch.index.translog.LocalTranslog;
 import org.opensearch.index.translog.SnapshotMatchers;
@@ -172,6 +181,10 @@ import org.opensearch.index.translog.TranslogException;
 import org.opensearch.index.translog.TranslogOperationHelper;
 import org.opensearch.index.translog.listener.TranslogEventListener;
 import org.opensearch.indices.replication.common.ReplicationType;
+import org.opensearch.storage.common.tiering.TieringUtils;
+import org.opensearch.storage.directory.TieredDirectory;
+import org.opensearch.test.ArrowAllocationLoggerThreadFilter;
+import org.opensearch.test.BouncyCastleThreadFilter;
 import org.opensearch.test.DummyShardLock;
 import org.opensearch.test.IndexSettingsModule;
 import org.opensearch.test.MockLogAppender;
@@ -264,6 +277,10 @@ import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
+@ThreadLeakFilters(filters = {
+    BouncyCastleThreadFilter.class,
+    ArrowAllocationLoggerThreadFilter.class,
+    CleanerDaemonThreadLeakFilter.class })
 public class InternalEngineTests extends EngineTestCase {
 
     public void testRemoteSegrepBatchedTranslogAppendAndRealtimeGet() throws Exception {
@@ -10424,4 +10441,91 @@ public class InternalEngineTests extends EngineTestCase {
         }
     }
 
+    public void testTieredDirectoryWiringRequiresTieredStore() {
+        IndexSettings defaultComposite = IndexSettingsModule.newIndexSettings(
+            "default_composite",
+            Settings.builder().put(indexSettings()).put(IndexModule.INDEX_COMPOSITE_STORE_TYPE_SETTING.getKey(), "default").build()
+        );
+        IndexSettings tieredComposite = IndexSettingsModule.newIndexSettings(
+            "tiered_composite",
+            Settings.builder()
+                .put(indexSettings())
+                .put(IndexModule.INDEX_COMPOSITE_STORE_TYPE_SETTING.getKey(), TieringUtils.TIERED_COMPOSITE_INDEX_TYPE)
+                .build()
+        );
+
+        assertFalse(InternalEngine.shouldWireTieredDirectory(defaultComposite));
+        assertTrue(InternalEngine.shouldWireTieredDirectory(tieredComposite));
+    }
+
+    public void testTieredDirectoryMergePredicateClearedOnCloseAndConstructorFailure() throws Exception {
+        IndexSettings tieredSettings = IndexSettingsModule.newIndexSettings(
+            "tiered_lifecycle",
+            Settings.builder()
+                .put(indexSettings())
+                .put(IndexModule.INDEX_COMPOSITE_STORE_TYPE_SETTING.getKey(), TieringUtils.TIERED_COMPOSITE_INDEX_TYPE)
+                .build()
+        );
+        FileCache fileCache = FileCacheFactory.createConcurrentLRUFileCache(1024 * 1024L, 1);
+        RemoteSegmentStoreDirectory remoteDir = new RemoteSegmentStoreDirectory(
+            mock(RemoteDirectory.class),
+            mock(RemoteDirectory.class),
+            mock(RemoteStoreMetadataLockManager.class),
+            threadPool,
+            shardId,
+            Collections.emptyMap()
+        );
+        try {
+            TieredDirectory failedDir = new TieredDirectory(
+                FSDirectory.open(createTempDir()),
+                remoteDir,
+                fileCache,
+                threadPool,
+                () -> null,
+                null
+            );
+            Store failedStore = createStore(tieredSettings, failedDir);
+            failedStore.incRef();
+            try {
+                expectThrows(
+                    IllegalStateException.class,
+                    () -> createEngine(
+                        config(tieredSettings, failedStore, createTempDir(), NoMergePolicy.INSTANCE, null).toBuilder()
+                            .primaryOperationPolicySupplier(() -> {
+                                throw new IllegalStateException("policy failure");
+                            })
+                            .build()
+                    )
+                );
+                assertFalse(failedDir.hasMergingSegmentPredicate());
+            } finally {
+                failedStore.decRef();
+                IOUtils.closeWhileHandlingException(failedStore);
+            }
+
+            TieredDirectory openDir = new TieredDirectory(
+                FSDirectory.open(createTempDir()),
+                remoteDir,
+                fileCache,
+                threadPool,
+                () -> null,
+                null
+            );
+            Store openStore = createStore(tieredSettings, openDir);
+            openStore.incRef();
+            try {
+                try (
+                    InternalEngine engine = createEngine(config(tieredSettings, openStore, createTempDir(), NoMergePolicy.INSTANCE, null))
+                ) {
+                    assertTrue(openDir.hasMergingSegmentPredicate());
+                }
+                assertFalse(openDir.hasMergingSegmentPredicate());
+            } finally {
+                openStore.decRef();
+                IOUtils.closeWhileHandlingException(openStore);
+            }
+        } finally {
+            fileCache.clear();
+        }
+    }
 }

@@ -10,6 +10,7 @@ package org.opensearch.storage.directory;
 
 import com.carrotsearch.randomizedtesting.annotations.ThreadLeakFilters;
 
+import org.apache.lucene.codecs.CodecUtil;
 import org.apache.lucene.store.FSDirectory;
 import org.apache.lucene.store.IOContext;
 import org.apache.lucene.store.IndexInput;
@@ -380,8 +381,11 @@ public class TieredSubdirectoryAwareDirectoryTests extends TieredStorageBaseTest
         try {
             String luceneFile = "_0_sync.cfe";
             try (IndexOutput out = directory.createOutput(luceneFile, IOContext.DEFAULT)) {
+                CodecUtil.writeHeader(out, "test", 0);
                 out.writeBytes(TEST_DATA, TEST_DATA.length);
+                CodecUtil.writeFooter(out);
             }
+            remoteSegmentStoreDirectory.copyFrom(localFsDir, luceneFile, luceneFile, IOContext.DEFAULT);
 
             Path switchablePath = getFilePathSwitchable(localFsDir, luceneFile);
             assertNotNull("File should be in FileCache before afterSyncToRemote", fileCache.get(switchablePath));

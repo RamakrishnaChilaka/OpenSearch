@@ -90,6 +90,12 @@ public class SegmentedCache<K, V> implements RefCountedCache<K, V> {
     }
 
     @Override
+    public V getIfPresentAndIncRef(K key) {
+        if (key == null) throw new NullPointerException();
+        return segmentFor(key).getIfPresentAndIncRef(key);
+    }
+
+    @Override
     public V put(K key, V value) {
         if (key == null || value == null) throw new NullPointerException();
         return segmentFor(key).put(key, value);

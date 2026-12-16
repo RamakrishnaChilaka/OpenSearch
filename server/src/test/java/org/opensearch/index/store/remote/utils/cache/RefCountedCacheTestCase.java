@@ -191,6 +191,29 @@ abstract class RefCountedCacheTestCase extends OpenSearchTestCase {
         assertEquals(1, refCountedCache.stats().removeCount());
     }
 
+    /**
+     * {@code getIfPresentAndIncRef} probes presence without recording a hit or miss, while still
+     * incrementing the reference count on a present entry until balanced by {@code decRef}.
+     */
+    public void testGetIfPresentAndIncRefRecordsNeitherHitNorMiss() {
+        assertNull(refCountedCache.getIfPresentAndIncRef("1"));
+        assertEquals(0, refCountedCache.stats().missCount());
+        assertEquals(0, refCountedCache.stats().hitCount());
+
+        refCountedCache.put("1", 10L);
+        assertEquals(10L, (long) refCountedCache.getIfPresentAndIncRef("1"));
+        assertEquals(0, refCountedCache.stats().hitCount());
+        assertEquals(0, refCountedCache.stats().missCount());
+        assertEquals(2, (int) refCountedCache.getRef("1"));
+
+        refCountedCache.decRef("1");
+        refCountedCache.decRef("1");
+        assertEquals(0, (int) refCountedCache.getRef("1"));
+        assertEquals(0L, refCountedCache.activeUsage());
+        assertEquals(0, refCountedCache.stats().hitCount());
+        assertEquals(0, refCountedCache.stats().missCount());
+    }
+
     public void testComputeStats() {
         refCountedCache.compute("1", (k, v) -> null);
         assertEquals(0, refCountedCache.stats().missCount());

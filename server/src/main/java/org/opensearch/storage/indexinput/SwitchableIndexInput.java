@@ -10,17 +10,21 @@ package org.opensearch.storage.indexinput;
 
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
+import org.apache.lucene.store.AlreadyClosedException;
 import org.apache.lucene.store.FSDirectory;
 import org.apache.lucene.store.IOContext;
 import org.apache.lucene.store.IndexInput;
 import org.apache.lucene.store.RandomAccessInput;
-import org.apache.lucene.util.IORunnable;
 import org.apache.lucene.util.Version;
-import org.opensearch.common.util.concurrent.ConcurrentCollections;
+import org.apache.lucene.util.WeakIdentityMap;
+import org.opensearch.common.Nullable;
+import org.opensearch.common.util.io.IOUtils;
 import org.opensearch.index.snapshots.blobstore.BlobStoreIndexShardSnapshot;
 import org.opensearch.index.store.RemoteSegmentStoreDirectory;
 import org.opensearch.index.store.StoreFileMetadata;
+import org.opensearch.index.store.remote.file.AbstractBlockIndexInput;
 import org.opensearch.index.store.remote.filecache.CachedFullFileIndexInput;
+import org.opensearch.index.store.remote.filecache.CachedIndexInput;
 import org.opensearch.index.store.remote.filecache.FileCache;
 import org.opensearch.index.store.remote.utils.TransferManager;
 import org.opensearch.storage.prefetch.TieredStoragePrefetchSettings;
@@ -28,8 +32,12 @@ import org.opensearch.threadpool.ThreadPool;
 
 import java.io.IOException;
 import java.nio.file.Path;
-import java.util.concurrent.ConcurrentMap;
+import java.util.ArrayList;
+import java.util.Comparator;
+import java.util.List;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.concurrent.locks.Condition;
 import java.util.concurrent.locks.Lock;
 import java.util.concurrent.locks.ReadWriteLock;
 import java.util.concurrent.locks.ReentrantLock;
@@ -46,26 +54,43 @@ import java.util.function.Supplier;
  * If Switchable Index Input hasn't switched we add one more entry _0.cfs pointing to the full file
  * If Switchable Index Input has switched we add block entries such as _0.cfs_block_0 pointing to the block files
  * Note that the Directory is only concerned about the switchable entry in FileCache while the SwitchableIndexInput handles the full file and block file entries
+ *
+ * Direct clones and slices of the cached root own the switchable FileCache reference. Callers must close them explicitly
+ * or wrap them in {@link SwitchableIndexInputWrapper}, which registers their Cleaner. Descendants share that ownership.
  */
 public class SwitchableIndexInput extends IndexInput implements Runnable, RandomAccessInput {
     private static final Logger logger = LogManager.getLogger(SwitchableIndexInput.class);
     private final AtomicReference<IndexInput> underlyingIndexInput = new AtomicReference<>();
     private final AtomicReference<IndexInput> localIndexInput = new AtomicReference<>();
     private final AtomicReference<IndexInput> remoteIndexInput = new AtomicReference<>();
+    private final AtomicReference<IndexInput> pendingLocalCleanup = new AtomicReference<>();
+    private final ReentrantLock localCleanupLock = new ReentrantLock();
     private final FileCache fileCache;
     private final Path fullFilePath;
+    @Nullable
+    private final ReentrantLock fullFileLifecycleLock;
+    @Nullable
+    private final Condition fullFileLifecycleCondition;
+    private FullFileState fullFileState;
+    private boolean fullFileCreationReferenceHeld;
+    private final AtomicBoolean switchableCreationReferenceHeld;
     private final Path switchableFilePath;
     private final String fileName;
     private final long fileLength;
     private final long offset;
+    @Nullable
+    private final InputFactory inputFactory;
     private final FSDirectory localDirectory;
     private final RemoteSegmentStoreDirectory remoteDirectory;
     private final TransferManager transferManager;
     private final boolean isClone;
+    private final boolean ownsSwitchableRef;
     private volatile boolean isClosed;
     private volatile boolean hasSwitchedToRemote;
     private volatile boolean cachedFromRemote;
-    private final ConcurrentMap<SwitchableIndexInput, Boolean> clones;
+    private volatile boolean fullFileRemoved;
+    private volatile SwitchCleanup pendingFullFileCleanup;
+    private final WeakIdentityMap<SwitchableIndexInput, Boolean> clones;
     private final Supplier<TieredStoragePrefetchSettings> tieredStoragePrefetchSettingsSupplier;
     private final ThreadPool threadPool;
 
@@ -92,7 +117,12 @@ public class SwitchableIndexInput extends IndexInput implements Runnable, Random
      */
     protected Lock objectLock;
 
-    // constructor for original index input
+    private enum FullFileState {
+        ACTIVE,
+        CLEANING,
+        REMOVED
+    }
+
     public SwitchableIndexInput(
         String resourceDescription,
         String fileName,
@@ -119,6 +149,8 @@ public class SwitchableIndexInput extends IndexInput implements Runnable, Random
             cacheFromRemote ? remoteDirectory.fileLength(fileName) : localDirectory.fileLength(fileName),
             cacheFromRemote,
             false,
+            false,
+            null,
             null,
             null,
             null,
@@ -128,7 +160,45 @@ public class SwitchableIndexInput extends IndexInput implements Runnable, Random
         );
     }
 
-    // constructor for clones/slices
+    SwitchableIndexInput(
+        String resourceDescription,
+        String fileName,
+        Path fullFilePath,
+        Path switchableFilePath,
+        FileCache fileCache,
+        FSDirectory localDirectory,
+        RemoteSegmentStoreDirectory remoteDirectory,
+        TransferManager transferManager,
+        long fileLength,
+        boolean cacheFromRemote,
+        ThreadPool threadPool,
+        Supplier<TieredStoragePrefetchSettings> tieredStoragePrefetchSettingsSupplier,
+        InputFactory inputFactory
+    ) throws IOException {
+        this(
+            resourceDescription,
+            fileName,
+            fullFilePath,
+            switchableFilePath,
+            fileCache,
+            localDirectory,
+            remoteDirectory,
+            transferManager,
+            0,
+            fileLength,
+            cacheFromRemote,
+            false,
+            false,
+            inputFactory,
+            null,
+            null,
+            null,
+            null,
+            threadPool,
+            tieredStoragePrefetchSettingsSupplier
+        );
+    }
+
     SwitchableIndexInput(
         String resourceDescription,
         String fileName,
@@ -142,9 +212,11 @@ public class SwitchableIndexInput extends IndexInput implements Runnable, Random
         long fileLength,
         boolean cacheFromRemote,
         boolean isClone,
+        boolean ownsSwitchableRef,
+        @Nullable InputFactory inputFactory,
         IndexInput clonedLocalIndexInput,
         IndexInput clonedRemoteIndexInput,
-        ConcurrentMap<SwitchableIndexInput, Boolean> clones,
+        WeakIdentityMap<SwitchableIndexInput, Boolean> clones,
         ReadWriteLock sharedLock,
         ThreadPool threadPool,
         Supplier<TieredStoragePrefetchSettings> tieredStoragePrefetchSettingsSupplier
@@ -158,22 +230,32 @@ public class SwitchableIndexInput extends IndexInput implements Runnable, Random
         this.fileName = fileName;
         this.offset = offset;
         this.fileLength = fileLength;
+        this.inputFactory = inputFactory;
         this.transferManager = transferManager;
         this.isClone = isClone;
+        this.ownsSwitchableRef = ownsSwitchableRef;
         this.cachedFromRemote = cacheFromRemote;
         this.hasSwitchedToRemote = cacheFromRemote;
+        this.fullFileRemoved = isClone || cacheFromRemote;
+        this.fullFileLifecycleLock = isClone ? null : new ReentrantLock();
+        this.fullFileLifecycleCondition = fullFileLifecycleLock == null ? null : fullFileLifecycleLock.newCondition();
+        this.fullFileState = isClone || cacheFromRemote ? FullFileState.REMOVED : FullFileState.ACTIVE;
+        this.fullFileCreationReferenceHeld = isClone == false && cacheFromRemote == false;
+        this.switchableCreationReferenceHeld = new AtomicBoolean(isClone == false && cacheFromRemote == false);
         this.isClosed = false;
         this.threadPool = threadPool;
         this.tieredStoragePrefetchSettingsSupplier = tieredStoragePrefetchSettingsSupplier;
         this.objectLock = new ReentrantLock();
         if (!isClone) {
             this.sharedLock = new ReentrantReadWriteLock();
-            this.clones = ConcurrentCollections.newConcurrentMapWithAggressiveConcurrency();
+            this.clones = WeakIdentityMap.newConcurrentHashMap();
             if (!cacheFromRemote) {
-                fileCache.put(
+                CachedIndexInput fullFileEntry = new CachedFullFileIndexInput(
+                    fileCache,
                     fullFilePath,
-                    new CachedFullFileIndexInput(fileCache, fullFilePath, localDirectory.openInput(fileName, IOContext.DEFAULT))
+                    inputFactory == null ? localDirectory.openInput(fileName, IOContext.DEFAULT) : inputFactory.openLocal()
                 );
+                fileCache.put(fullFilePath, fullFileEntry);
                 localIndexInput.set(getLocalIndexInput());
                 underlyingIndexInput.set(localIndexInput.get());
             } else {
@@ -194,101 +276,405 @@ public class SwitchableIndexInput extends IndexInput implements Runnable, Random
     }
 
     public void switchToRemote() throws IOException, IllegalStateException {
+        SwitchCleanup cleanup = new SwitchCleanup();
+        Throwable failure = null;
         sharedLock.writeLock().lock();
         try {
-            objectLock.lock();
-            try {
-                if (isClosed || hasSwitchedToRemote) return;
-                validateFilePresentInRemote();
-                remoteIndexInput.set(getRemoteIndexInput());
-                IndexInput localIndexInput = underlyingIndexInput.get();
-                if (isClone) remoteIndexInput.get().seek(localIndexInput.getFilePointer());
-                underlyingIndexInput.set(remoteIndexInput.get());
-                if (!isClone) {
-                    clones.keySet().forEach(c -> {
-                        try {
-                            c.switchToRemote();
-                        } catch (IOException e) {
-                            logger.error("Failed to switch IndexInput to remote - " + c, e);
-                        }
-                    });
-                }
-                localIndexInput.close();
-                hasSwitchedToRemote = true;
-                if (!isClone) fileCache.remove(fullFilePath);
-            } finally {
-                objectLock.unlock();
-            }
+            switchToRemote(cleanup);
+        } catch (IOException | RuntimeException | Error e) {
+            failure = e;
         } finally {
             sharedLock.writeLock().unlock();
+        }
+        try {
+            beforeDeferredCleanup();
+        } catch (RuntimeException | Error e) {
+            failure = SwitchCleanup.addFailure(failure, e);
+        }
+        failure = cleanup.run(failure);
+        rethrowSwitchFailure(failure);
+    }
+
+    private void switchToRemote(SwitchCleanup cleanup) throws IOException, IllegalStateException {
+        objectLock.lock();
+        try {
+            if (hasSwitchedToRemote) {
+                if (!isClone) {
+                    List<SwitchableIndexInput> liveClones = liveClones();
+                    liveClones.sort(Comparator.comparing(SwitchableIndexInput::ownsSwitchableRef));
+                    for (SwitchableIndexInput clone : liveClones) {
+                        clone.switchToRemote(cleanup);
+                    }
+                }
+                deferLocalCleanup(cleanup);
+                if (!isClone && fullFileRemoved == false) {
+                    cleanup.removeFullFile(this);
+                }
+                return;
+            }
+            if (isClosed) {
+                return;
+            }
+            validateFilePresentInRemote();
+            IndexInput previousInput = underlyingIndexInput.get();
+            IndexInput previousRemoteInput = remoteIndexInput.get();
+            IndexInput newRemoteInput = getRemoteIndexInput();
+            try {
+                if (isClone) {
+                    newRemoteInput.seek(previousInput.getFilePointer());
+                }
+            } catch (IOException | RuntimeException e) {
+                try {
+                    newRemoteInput.close();
+                } catch (IOException closeException) {
+                    e.addSuppressed(closeException);
+                }
+                throw e;
+            }
+            remoteIndexInput.set(newRemoteInput);
+            underlyingIndexInput.set(newRemoteInput);
+            if (previousRemoteInput != null) {
+                previousRemoteInput.close();
+            }
+            if (!isClone) {
+                List<SwitchableIndexInput> liveClones = liveClones();
+                liveClones.sort(Comparator.comparing(SwitchableIndexInput::ownsSwitchableRef));
+                for (SwitchableIndexInput clone : liveClones) {
+                    try {
+                        beforeSwitchCloneToRemote(clone);
+                        clone.switchToRemote(cleanup);
+                    } catch (IOException e) {
+                        logger.error("Failed to switch IndexInput to remote - " + clone, e);
+                        throw e;
+                    }
+                }
+            }
+            deferLocalCleanup(cleanup);
+            hasSwitchedToRemote = true;
+            if (!isClone) {
+                cleanup.removeFullFile(this);
+            }
+        } finally {
+            objectLock.unlock();
+        }
+    }
+
+    protected void beforeSwitchCloneToRemote(SwitchableIndexInput clone) throws IOException {}
+
+    protected void beforeDeferredCleanup() {}
+
+    protected void closeLocalInput(IndexInput input) throws IOException {
+        input.close();
+    }
+
+    protected void removeFullFileFromCache() {
+        if (fullFileLifecycleLock == null) {
+            return;
+        }
+        final boolean releaseReference;
+        fullFileLifecycleLock.lock();
+        try {
+            releaseReference = fullFileCreationReferenceHeld;
+            fullFileCreationReferenceHeld = false;
+        } finally {
+            fullFileLifecycleLock.unlock();
+        }
+        if (releaseReference) {
+            fileCache.decRef(fullFilePath);
+        }
+        fileCache.remove(fullFilePath);
+    }
+
+    private void deferLocalCleanup(SwitchCleanup cleanup) {
+        IndexInput localInput = localIndexInput.getAndSet(null);
+        if (localInput != null && pendingLocalCleanup.compareAndSet(null, localInput) == false) {
+            throw new IllegalStateException("Local input cleanup is already pending for [" + fileName + "]");
+        }
+        if (pendingLocalCleanup.get() != null) {
+            cleanup.closeLocal(this);
+        }
+    }
+
+    private boolean closePendingLocalInput() throws IOException {
+        if (pendingLocalCleanup.get() == null) {
+            return true;
+        }
+        if (localCleanupLock.tryLock() == false) {
+            return false;
+        }
+        try {
+            return closePendingLocalInputWhileLocked();
+        } finally {
+            localCleanupLock.unlock();
+        }
+    }
+
+    private void closePendingLocalInputBlocking() throws IOException {
+        localCleanupLock.lock();
+        try {
+            closePendingLocalInputWhileLocked();
+        } finally {
+            localCleanupLock.unlock();
+        }
+    }
+
+    private boolean closePendingLocalInputWhileLocked() throws IOException {
+        IndexInput input = pendingLocalCleanup.get();
+        if (input == null) {
+            return true;
+        }
+        closeLocalInput(input);
+        pendingLocalCleanup.compareAndSet(input, null);
+        return pendingLocalCleanup.get() == null;
+    }
+
+    private boolean removeFullFileIfNeeded() {
+        if (fullFileRemoved || fullFileLifecycleLock == null) {
+            return true;
+        }
+        fullFileLifecycleLock.lock();
+        try {
+            if (fullFileState == FullFileState.REMOVED) {
+                fullFileRemoved = true;
+                return true;
+            }
+            if (fullFileState == FullFileState.CLEANING) {
+                return false;
+            }
+            fullFileState = FullFileState.CLEANING;
+        } finally {
+            fullFileLifecycleLock.unlock();
+        }
+        try {
+            removeFullFileFromCache();
+            fullFileLifecycleLock.lock();
+            try {
+                fullFileState = FullFileState.REMOVED;
+                fullFileLifecycleCondition.signalAll();
+            } finally {
+                fullFileLifecycleLock.unlock();
+            }
+            fullFileRemoved = true;
+            return true;
+        } catch (RuntimeException | Error e) {
+            fullFileLifecycleLock.lock();
+            try {
+                fullFileState = FullFileState.ACTIVE;
+                fullFileLifecycleCondition.signalAll();
+            } finally {
+                fullFileLifecycleLock.unlock();
+            }
+            throw e;
+        }
+    }
+
+    /**
+     * Releases this root's switchable creation reference exactly once.
+     */
+    public void releaseSwitchableCreationReference() {
+        if (switchableCreationReferenceHeld.getAndSet(false)) {
+            fileCache.decRef(switchableFilePath);
+        }
+    }
+
+    /** Retires this lifecycle before directory-level path removal. */
+    public boolean retireFullFile() throws IOException {
+        if (fullFileLifecycleLock == null) {
+            return false;
+        }
+        fullFileLifecycleLock.lock();
+        try {
+            while (fullFileState == FullFileState.CLEANING) {
+                try {
+                    fullFileLifecycleCondition.await();
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    throw new IOException("Interrupted while waiting for full file cleanup [" + fileName + "]", e);
+                }
+            }
+            fullFileState = FullFileState.REMOVED;
+            boolean releaseReference = fullFileCreationReferenceHeld;
+            fullFileCreationReferenceHeld = false;
+            return releaseReference;
+        } finally {
+            fullFileLifecycleLock.unlock();
         }
     }
 
     @Override
     public void close() throws IOException {
-        withOptionalLock(() -> {
+        close(false);
+    }
+
+    /**
+     * Closes this input on behalf of the {@link FileCache} removal listener, which runs while the segment lock of the
+     * switchable entry is held. The pending full file removal takes another segment lock, so it is handed to a
+     * background thread instead of running inline.
+     */
+    void closeFromCacheRemoval() throws IOException {
+        close(true);
+    }
+
+    private void close(boolean deferPendingFullFileCleanup) throws IOException {
+        boolean releaseSwitchableRef = false;
+        objectLock.lock();
+        try {
             if (!isClosed) {
-                if (localIndexInput.get() != null) localIndexInput.get().close();
-                if (remoteIndexInput.get() != null) remoteIndexInput.get().close();
-                if (isClone) {
-                    clones.remove(this);
-                    fileCache.decRef(switchableFilePath);
-                } else {
-                    /*
-                     We do not close the clones as it may cause deadlocks - between index-input-cleaner thread and thread which calls composite directory delete
-                     Further since we are using a Wrapper on top of SwitchableIndexInput which is using a Cleaner,
-                     close will automatically be called once object is phantom reachable
-                     */
-                    clones.clear();
+                IndexInput localInput = localIndexInput.getAndSet(null);
+                IndexInput remoteInput = remoteIndexInput.get();
+                Throwable failure = null;
+                try {
+                    if (localInput != null && pendingLocalCleanup.compareAndSet(null, localInput) == false) {
+                        throw new IllegalStateException("Local input cleanup is already pending for [" + fileName + "]");
+                    }
+                    closePendingLocalInputBlocking();
+                } catch (IOException | RuntimeException | Error e) {
+                    failure = e;
                 }
-                isClosed = true;
+                try {
+                    IOUtils.close(remoteInput);
+                    remoteIndexInput.compareAndSet(remoteInput, null);
+                } catch (IOException | RuntimeException | Error e) {
+                    failure = SwitchCleanup.addFailure(failure, e);
+                }
+                if (failure == null) {
+                    if (isClone) {
+                        clones.remove(this);
+                        releaseSwitchableRef = ownsSwitchableRef;
+                    } else {
+                        clones.clear();
+                    }
+                    isClosed = true;
+                }
+                rethrowSwitchFailure(failure);
             }
-        });
+        } finally {
+            objectLock.unlock();
+            if (releaseSwitchableRef) {
+                fileCache.decRef(switchableFilePath);
+            }
+            SwitchCleanup pendingCleanup = pendingFullFileCleanup;
+            if (pendingCleanup != null) {
+                if (deferPendingFullFileCleanup) {
+                    deferFullFileRemoval(pendingCleanup);
+                } else {
+                    completeFullFileRemoval(pendingCleanup);
+                }
+            }
+        }
+    }
+
+    private void completeFullFileRemoval(SwitchCleanup pendingCleanup) {
+        try {
+            pendingCleanup.completeFullFileRemovalIfDrained();
+        } catch (RuntimeException e) {
+            logger.warn("Failed to remove the full file entry of [{}] after close finished the local cleanup", fileName, e);
+        }
+    }
+
+    private void deferFullFileRemoval(SwitchCleanup pendingCleanup) {
+        try {
+            threadPool.executor(ThreadPool.Names.GENERIC).execute(() -> completeFullFileRemoval(pendingCleanup));
+        } catch (RuntimeException e) {
+            logger.warn("Failed to schedule the full file entry removal of [{}] after a cache eviction", fileName, e);
+        }
     }
 
     @Override
     public long getFilePointer() {
-        return withOptionalLock(() -> underlyingIndexInput.get().getFilePointer());
+        final boolean locked = acquireOptionalLock();
+        try {
+            return underlyingIndexInput.get().getFilePointer();
+        } finally {
+            releaseOptionalLock(locked);
+        }
     }
 
     @Override
     public void seek(long pos) throws IOException {
-        withOptionalLock(() -> underlyingIndexInput.get().seek(pos));
+        final boolean locked = acquireOptionalLock();
+        try {
+            underlyingIndexInput.get().seek(pos);
+        } finally {
+            releaseOptionalLock(locked);
+        }
     }
 
     @Override
     public long length() {
-        return withOptionalLock(() -> underlyingIndexInput.get().length());
+        final boolean locked = acquireOptionalLock();
+        try {
+            return underlyingIndexInput.get().length();
+        } finally {
+            releaseOptionalLock(locked);
+        }
     }
 
     @Override
     public byte readByte(long pos) throws IOException {
-        return withOptionalLock(() -> ((RandomAccessInput) underlyingIndexInput.get()).readByte(pos));
+        final boolean locked = acquireOptionalLock();
+        try {
+            return ((RandomAccessInput) underlyingIndexInput.get()).readByte(pos);
+        } finally {
+            releaseOptionalLock(locked);
+        }
     }
 
     @Override
     public short readShort(long pos) throws IOException {
-        return withOptionalLock(() -> ((RandomAccessInput) underlyingIndexInput.get()).readShort(pos));
+        final boolean locked = acquireOptionalLock();
+        try {
+            return ((RandomAccessInput) underlyingIndexInput.get()).readShort(pos);
+        } finally {
+            releaseOptionalLock(locked);
+        }
     }
 
     @Override
     public int readInt(long pos) throws IOException {
-        return withOptionalLock(() -> ((RandomAccessInput) underlyingIndexInput.get()).readInt(pos));
+        final boolean locked = acquireOptionalLock();
+        try {
+            return ((RandomAccessInput) underlyingIndexInput.get()).readInt(pos);
+        } finally {
+            releaseOptionalLock(locked);
+        }
     }
 
     @Override
     public long readLong(long pos) throws IOException {
-        return withOptionalLock(() -> ((RandomAccessInput) underlyingIndexInput.get()).readLong(pos));
+        final boolean locked = acquireOptionalLock();
+        try {
+            return ((RandomAccessInput) underlyingIndexInput.get()).readLong(pos);
+        } finally {
+            releaseOptionalLock(locked);
+        }
     }
 
     @Override
     public SwitchableIndexInput clone() {
         sharedLock.readLock().lock();
+        final boolean childOwnsSwitchableRef = isClone == false;
+        boolean refAcquired = false;
+        IndexInput clonedDelegate = null;
         try {
-            return withOptionalLock(() -> {
+            ensureOpen();
+            if (childOwnsSwitchableRef) {
                 fileCache.incRef(switchableFilePath);
+                refAcquired = true;
+            }
+            final boolean switched = hasSwitchedToRemote;
+            IndexInput delegate = switched ? remoteIndexInput.get() : localIndexInput.get();
+            ensureDelegateOpen(switched, delegate);
+            try {
+                clonedDelegate = delegate.clone();
+            } catch (RuntimeException e) {
+                ensureDelegateOpen(switched, delegate);
+                throw e;
+            }
+            final IndexInput childDelegate = clonedDelegate;
+            SwitchableIndexInput clonedIndexInput = withOptionalLock(() -> {
                 try {
-                    SwitchableIndexInput clonedIndexInput = new SwitchableIndexInput(
+                    SwitchableIndexInput child = new SwitchableIndexInput(
                         "SwitchableIndexInput Clone (path=" + fullFilePath.toString() + ")\"",
                         fileName,
                         fullFilePath,
@@ -299,22 +685,29 @@ public class SwitchableIndexInput extends IndexInput implements Runnable, Random
                         transferManager,
                         this.offset,
                         this.fileLength,
-                        hasSwitchedToRemote,
+                        switched,
                         true,
-                        (!hasSwitchedToRemote && localIndexInput.get() != null) ? localIndexInput.get().clone() : null,
-                        (hasSwitchedToRemote && remoteIndexInput.get() != null) ? remoteIndexInput.get().clone() : null,
+                        childOwnsSwitchableRef,
+                        inputFactory,
+                        switched ? null : childDelegate,
+                        switched ? childDelegate : null,
                         clones,
                         sharedLock,
                         threadPool,
                         tieredStoragePrefetchSettingsSupplier
                     );
-                    clonedIndexInput.seek(getFilePointer());
-                    clones.put(clonedIndexInput, true);
-                    return clonedIndexInput;
+                    child.seek(getFilePointer());
+                    clones.put(child, true);
+                    return child;
                 } catch (IOException e) {
                     throw new RuntimeException(e);
                 }
             });
+            clonedDelegate = null;
+            return clonedIndexInput;
+        } catch (RuntimeException | Error e) {
+            releaseChildResourcesOnFailure(clonedDelegate, refAcquired, e);
+            throw e;
         } finally {
             sharedLock.readLock().unlock();
         }
@@ -323,11 +716,30 @@ public class SwitchableIndexInput extends IndexInput implements Runnable, Random
     @Override
     public SwitchableIndexInput slice(String sliceDescription, long offset, long length) {
         sharedLock.readLock().lock();
+        final boolean childOwnsSwitchableRef = isClone == false;
+        boolean refAcquired = false;
+        IndexInput slicedDelegate = null;
         try {
-            return withOptionalLock(() -> {
+            ensureOpen();
+            if (childOwnsSwitchableRef) {
                 fileCache.incRef(switchableFilePath);
+                refAcquired = true;
+            }
+            final boolean switched = hasSwitchedToRemote;
+            IndexInput delegate = switched ? remoteIndexInput.get() : localIndexInput.get();
+            ensureDelegateOpen(switched, delegate);
+            try {
+                slicedDelegate = delegate.slice(sliceDescription, offset, length);
+            } catch (IOException e) {
+                throw new RuntimeException(e);
+            } catch (RuntimeException e) {
+                ensureDelegateOpen(switched, delegate);
+                throw e;
+            }
+            final IndexInput childDelegate = slicedDelegate;
+            SwitchableIndexInput slicedIndexInput = withOptionalLock(() -> {
                 try {
-                    SwitchableIndexInput slicedIndexInput = new SwitchableIndexInput(
+                    SwitchableIndexInput child = new SwitchableIndexInput(
                         "SwitchableIndexInput Slice " + sliceDescription + "(path=" + fullFilePath.toString() + ")\"",
                         fileName,
                         fullFilePath,
@@ -338,26 +750,29 @@ public class SwitchableIndexInput extends IndexInput implements Runnable, Random
                         transferManager,
                         this.offset + offset,
                         length,
-                        hasSwitchedToRemote,
+                        switched,
                         true,
-                        (!hasSwitchedToRemote && localIndexInput.get() != null)
-                            ? localIndexInput.get().slice(sliceDescription, offset, length)
-                            : null,
-                        (hasSwitchedToRemote && remoteIndexInput.get() != null)
-                            ? remoteIndexInput.get().slice(sliceDescription, offset, length)
-                            : null,
+                        childOwnsSwitchableRef,
+                        inputFactory,
+                        switched ? null : childDelegate,
+                        switched ? childDelegate : null,
                         clones,
                         sharedLock,
                         threadPool,
                         tieredStoragePrefetchSettingsSupplier
                     );
-                    slicedIndexInput.seek(0);
-                    clones.put(slicedIndexInput, true);
-                    return slicedIndexInput;
+                    child.seek(0);
+                    clones.put(child, true);
+                    return child;
                 } catch (IOException e) {
                     throw new RuntimeException(e);
                 }
             });
+            slicedDelegate = null;
+            return slicedIndexInput;
+        } catch (RuntimeException | Error e) {
+            releaseChildResourcesOnFailure(slicedDelegate, refAcquired, e);
+            throw e;
         } finally {
             sharedLock.readLock().unlock();
         }
@@ -365,53 +780,115 @@ public class SwitchableIndexInput extends IndexInput implements Runnable, Random
 
     @Override
     public byte readByte() throws IOException {
-        return withOptionalLock(() -> underlyingIndexInput.get().readByte());
+        final boolean locked = acquireOptionalLock();
+        try {
+            return underlyingIndexInput.get().readByte();
+        } finally {
+            releaseOptionalLock(locked);
+        }
     }
 
     @Override
     public short readShort() throws IOException {
-        return withOptionalLock(() -> underlyingIndexInput.get().readShort());
+        final boolean locked = acquireOptionalLock();
+        try {
+            return underlyingIndexInput.get().readShort();
+        } finally {
+            releaseOptionalLock(locked);
+        }
     }
 
     @Override
     public int readInt() throws IOException {
-        return withOptionalLock(() -> underlyingIndexInput.get().readInt());
+        final boolean locked = acquireOptionalLock();
+        try {
+            return underlyingIndexInput.get().readInt();
+        } finally {
+            releaseOptionalLock(locked);
+        }
     }
 
     @Override
     public long readLong() throws IOException {
-        return withOptionalLock(() -> underlyingIndexInput.get().readLong());
+        final boolean locked = acquireOptionalLock();
+        try {
+            return underlyingIndexInput.get().readLong();
+        } finally {
+            releaseOptionalLock(locked);
+        }
     }
 
     @Override
     public int readVInt() throws IOException {
-        return withOptionalLock(() -> underlyingIndexInput.get().readVInt());
+        final boolean locked = acquireOptionalLock();
+        try {
+            return underlyingIndexInput.get().readVInt();
+        } finally {
+            releaseOptionalLock(locked);
+        }
     }
 
     @Override
     public long readVLong() throws IOException {
-        return withOptionalLock(() -> underlyingIndexInput.get().readVLong());
+        final boolean locked = acquireOptionalLock();
+        try {
+            return underlyingIndexInput.get().readVLong();
+        } finally {
+            releaseOptionalLock(locked);
+        }
     }
 
     @Override
     public void readBytes(byte[] b, int offset, int len) throws IOException {
-        withOptionalLock(() -> underlyingIndexInput.get().readBytes(b, offset, len));
+        final boolean locked = acquireOptionalLock();
+        try {
+            underlyingIndexInput.get().readBytes(b, offset, len);
+        } finally {
+            releaseOptionalLock(locked);
+        }
     }
 
-    // Visible for testing
     public boolean hasSwitchedToRemote() {
         return hasSwitchedToRemote;
     }
 
-    // Visible for testing
+    public boolean hasCompletedSwitchToRemote() {
+        return hasSwitchedToRemote && pendingLocalCleanup.get() == null && (isClone || fullFileRemoved);
+    }
+
     public boolean isCachedFromRemote() {
         return cachedFromRemote;
+    }
+
+    public boolean ownsSwitchableRef() {
+        return ownsSwitchableRef;
+    }
+
+    private List<SwitchableIndexInput> liveClones() {
+        List<SwitchableIndexInput> liveClones = new ArrayList<>();
+        clones.keyIterator().forEachRemaining(liveClones::add);
+        return liveClones;
+    }
+
+    private static void rethrowSwitchFailure(Throwable failure) throws IOException {
+        if (failure == null) {
+            return;
+        }
+        if (failure instanceof IOException ioException) {
+            throw ioException;
+        }
+        if (failure instanceof RuntimeException runtimeException) {
+            throw runtimeException;
+        }
+        throw (Error) failure;
     }
 
     private void validateFilePresentInRemote() {
         RemoteSegmentStoreDirectory.UploadedSegmentMetadata uploadedSegmentMetadata = remoteDirectory.getSegmentsUploadedToRemoteStore()
             .get(fileName);
-        if (uploadedSegmentMetadata == null) {
+        boolean isFilePresentInRemote = uploadedSegmentMetadata != null
+            || (inputFactory != null && remoteDirectory.getExistingRemoteFilename(fileName) != null);
+        if (isFilePresentInRemote == false) {
             throw new IllegalStateException("Cannot switch to remote as file " + fileName + " not present in remote");
         }
     }
@@ -422,7 +899,13 @@ public class SwitchableIndexInput extends IndexInput implements Runnable, Random
         return indexInput;
     }
 
-    protected IndexInput getRemoteIndexInput() {
+    protected IndexInput getRemoteIndexInput() throws IOException {
+        if (inputFactory != null) {
+            IndexInput remoteInput = inputFactory.openRemote(offset, fileLength);
+            return remoteInput instanceof AbstractBlockIndexInput
+                ? new LazyBlockIndexInput((AbstractBlockIndexInput) remoteInput)
+                : remoteInput;
+        }
         RemoteSegmentStoreDirectory.UploadedSegmentMetadata uploadedSegmentMetadata = remoteDirectory.getSegmentsUploadedToRemoteStore()
             .get(fileName);
         BlobStoreIndexShardSnapshot.FileInfo fileInfo = new BlobStoreIndexShardSnapshot.FileInfo(
@@ -430,18 +913,35 @@ public class SwitchableIndexInput extends IndexInput implements Runnable, Random
             new StoreFileMetadata(fileName, uploadedSegmentMetadata.getLength(), uploadedSegmentMetadata.getChecksum(), Version.LATEST),
             null
         );
-        return new OnDemandPrefetchBlockSnapshotIndexInput(
-            "Remote Index Input",
-            fileInfo,
-            offset,
-            fileLength,
-            false,
-            localDirectory,
-            transferManager,
-            threadPool,
-            fileCache,
-            tieredStoragePrefetchSettingsSupplier
+        return new LazyBlockIndexInput(
+            new OnDemandPrefetchBlockSnapshotIndexInput(
+                "Remote Index Input",
+                fileInfo,
+                offset,
+                fileLength,
+                false,
+                localDirectory,
+                transferManager,
+                threadPool,
+                fileCache,
+                tieredStoragePrefetchSettingsSupplier
+            )
         );
+    }
+
+    /**
+     * Opens local and remote delegates for an alternate storage format.
+     */
+    public interface InputFactory {
+        /**
+         * Opens the local full-file input.
+         */
+        IndexInput openLocal() throws IOException;
+
+        /**
+         * Opens a remote input for the requested logical range.
+         */
+        IndexInput openRemote(long logicalOffset, long logicalLength) throws IOException;
     }
 
     /**
@@ -455,7 +955,12 @@ public class SwitchableIndexInput extends IndexInput implements Runnable, Random
 
     @Override
     public void prefetch(long offset, long length) throws IOException {
-        this.underlyingIndexInput.get().prefetch(offset, length);
+        final boolean locked = acquireOptionalLock();
+        try {
+            underlyingIndexInput.get().prefetch(offset, length);
+        } finally {
+            releaseOptionalLock(locked);
+        }
     }
 
     @Override
@@ -467,28 +972,163 @@ public class SwitchableIndexInput extends IndexInput implements Runnable, Random
         }
     }
 
-    private void withOptionalLock(IORunnable operation) throws IOException {
+    /**
+     * Acquires {@link #objectLock} unless this input has already switched to remote. The hot read paths call this
+     * directly instead of passing a lambda, so they neither allocate nor box. Read {@link #underlyingIndexInput} only
+     * after this method returns, and pass the result to {@link #releaseOptionalLock(boolean)} in a {@code finally} block.
+     *
+     * @return whether the caller holds {@link #objectLock}
+     */
+    private boolean acquireOptionalLock() {
+        ensureOpen();
         if (hasSwitchedToRemote) {
-            operation.run();
-            return;
+            return false;
         }
         objectLock.lock();
         try {
-            operation.run();
-        } finally {
+            // close may have completed while this thread waited for the lock
+            ensureOpen();
+        } catch (RuntimeException | Error e) {
+            objectLock.unlock();
+            throw e;
+        }
+        return true;
+    }
+
+    /**
+     * Releases {@link #objectLock} if {@link #acquireOptionalLock()} acquired it. Never re-read {@link #hasSwitchedToRemote}
+     * here: a reader that queued behind a switch holds the lock even though the flag is now set.
+     */
+    private void releaseOptionalLock(boolean locked) {
+        if (locked) {
             objectLock.unlock();
         }
     }
 
     private <T, E extends Exception> T withOptionalLock(ThrowingSupplier<T, E> operation) throws E {
-        if (hasSwitchedToRemote) {
-            return operation.get();
-        }
-        objectLock.lock();
+        final boolean locked = acquireOptionalLock();
         try {
             return operation.get();
         } finally {
-            objectLock.unlock();
+            releaseOptionalLock(locked);
+        }
+    }
+
+    private void ensureOpen() {
+        if (isClosed) {
+            throw new AlreadyClosedException("SwitchableIndexInput is already closed [" + fileName + "]");
+        }
+    }
+
+    private void ensureDelegateOpen(boolean switched, IndexInput capturedDelegate) {
+        if (capturedDelegate == null || isClosed || (switched ? remoteIndexInput : localIndexInput).get() != capturedDelegate) {
+            throw new AlreadyClosedException("SwitchableIndexInput is already closed [" + fileName + "]");
+        }
+    }
+
+    private void releaseChildResourcesOnFailure(IndexInput childDelegate, boolean refAcquired, Throwable failure) {
+        if (childDelegate != null) {
+            try {
+                childDelegate.close();
+            } catch (IOException | RuntimeException | Error e) {
+                failure.addSuppressed(e);
+            }
+        }
+        if (refAcquired == false) {
+            return;
+        }
+        try {
+            fileCache.decRef(switchableFilePath);
+        } catch (RuntimeException | Error e) {
+            failure.addSuppressed(e);
+        }
+    }
+
+    private static final class SwitchCleanup {
+        private final List<SwitchableIndexInput> localInputs = new ArrayList<>();
+        private SwitchableIndexInput fullFileOwner;
+
+        private void closeLocal(SwitchableIndexInput owner) {
+            localInputs.add(owner);
+        }
+
+        private void removeFullFile(SwitchableIndexInput owner) {
+            fullFileOwner = owner;
+        }
+
+        private Throwable run(Throwable failure) {
+            boolean localCleanupSucceeded = true;
+            for (SwitchableIndexInput owner : localInputs) {
+                try {
+                    if (owner.closePendingLocalInput() == false) {
+                        localCleanupSucceeded = false;
+                    }
+                } catch (IOException | RuntimeException | Error e) {
+                    failure = addFailure(failure, e);
+                    localCleanupSucceeded = false;
+                }
+            }
+            if (fullFileOwner != null && fullFileOwner.fullFileRemoved == false) {
+                if (localCleanupSucceeded == false) {
+                    for (SwitchableIndexInput owner : localInputs) {
+                        owner.pendingFullFileCleanup = this;
+                    }
+                    localCleanupSucceeded = allLocalInputsDrained();
+                }
+                if (localCleanupSucceeded) {
+                    try {
+                        if (fullFileOwner.removeFullFileIfNeeded() == false) {
+                            return failure;
+                        }
+                        clearHandoff();
+                    } catch (RuntimeException | Error e) {
+                        failure = addFailure(failure, e);
+                    }
+                }
+            }
+            return failure;
+        }
+
+        private boolean allLocalInputsDrained() {
+            for (SwitchableIndexInput owner : localInputs) {
+                if (owner.pendingLocalCleanup.get() != null) {
+                    return false;
+                }
+            }
+            return true;
+        }
+
+        private void completeFullFileRemovalIfDrained() {
+            if (fullFileOwner == null) {
+                return;
+            }
+            if (fullFileOwner.fullFileRemoved) {
+                clearHandoff();
+                return;
+            }
+            if (allLocalInputsDrained() == false) {
+                return;
+            }
+            if (fullFileOwner.removeFullFileIfNeeded()) {
+                clearHandoff();
+            }
+        }
+
+        private void clearHandoff() {
+            for (SwitchableIndexInput owner : localInputs) {
+                SwitchCleanup pendingCleanup = owner.pendingFullFileCleanup;
+                if (pendingCleanup != null && pendingCleanup.fullFileOwner == fullFileOwner) {
+                    owner.pendingFullFileCleanup = null;
+                }
+            }
+        }
+
+        private static Throwable addFailure(Throwable failure, Throwable next) {
+            if (failure == null) {
+                return next;
+            }
+            failure.addSuppressed(next);
+            return failure;
         }
     }
 
