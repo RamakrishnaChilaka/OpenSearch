@@ -64,6 +64,30 @@ import static org.hamcrest.object.HasToString.hasToString;
 
 public class IndexSettingsTests extends OpenSearchTestCase {
 
+    public void testWarmReplicaReadsSettingIsDynamicAndIndexScoped() {
+        final IndexMetadata metadata = newIndexMeta("index", Settings.EMPTY);
+        final IndexSettings settings = new IndexSettings(metadata, Settings.EMPTY);
+        final IndexSettings otherIndex = new IndexSettings(newIndexMeta("other", Settings.EMPTY), Settings.EMPTY);
+        assertFalse(settings.isWarmReplicaReadsEnabled());
+        assertTrue(IndexSettings.INDEX_WARM_REPLICA_READS_ENABLED.isDynamic());
+        assertTrue(IndexSettings.INDEX_WARM_REPLICA_READS_ENABLED.hasIndexScope());
+
+        assertTrue(
+            settings.updateIndexMetadata(
+                IndexMetadata.builder(metadata)
+                    .settings(
+                        Settings.builder().put(metadata.getSettings()).put(IndexSettings.INDEX_WARM_REPLICA_READS_ENABLED.getKey(), true)
+                    )
+                    .build()
+            )
+        );
+        assertTrue(settings.isWarmReplicaReadsEnabled());
+        assertFalse("another index must remain disabled", otherIndex.isWarmReplicaReadsEnabled());
+
+        assertTrue(settings.updateIndexMetadata(metadata));
+        assertFalse("removing the setting should restore its default", settings.isWarmReplicaReadsEnabled());
+    }
+
     public void testRunListener() {
         Version version = VersionUtils.getPreviousVersion();
         Settings theSettings = Settings.builder()

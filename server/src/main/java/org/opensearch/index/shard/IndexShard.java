@@ -1952,6 +1952,26 @@ public class IndexShard extends AbstractIndexShardComponent implements IndicesCl
         return checkpoint;
     }
 
+    /**
+     * Computes a metadata-free {@link ReplicationCheckpoint} ({@code primaryTerm}, {@code generation},
+     * {@code version}) for warm refresh-eligibility tracking, including no-op refreshes that initialize
+     * tracking when {@code index.warm.replica_reads.enabled} is toggled on.
+     */
+    ReplicationCheckpoint computeRefreshCheckpoint(SegmentInfos segmentInfos) {
+        if (segmentInfos == null) {
+            return ReplicationCheckpoint.empty(shardId);
+        }
+        final Engine currentEngine = getEngineOrNull();
+        final String codec = currentEngine != null ? currentEngine.config().getCodec().getName() : getDefaultCodecName();
+        return new ReplicationCheckpoint(
+            this.shardId,
+            getOperationPrimaryTerm(),
+            segmentInfos.getGeneration(),
+            segmentInfos.getVersion(),
+            codec
+        );
+    }
+
     public void publishReferencedSegments() throws IOException {
         assert referencedSegmentsPublisher != null;
         referencedSegmentsPublisher.publish(this, computeReferencedSegmentsCheckpoint());
@@ -3255,6 +3275,35 @@ public class IndexShard extends AbstractIndexShardComponent implements IndicesCl
                 indexSettings.getSoftDeleteRetentionOperations()
             );
         }
+        if (indexSettings.isWarmReplicaReadsEnabled() == false) {
+            replicationTracker.clearLatestRefreshCheckpoint();
+        } else if (engineOrNull != null
+            && indexSettings.isWarmIndex()
+            && indexSettings.isSegRepEnabledOrRemoteNode()
+            && routingEntry().primary()
+            && replicationTracker.getLatestRefreshCheckpoint() == null) {
+                // Idle shards may skip scheduled refreshes entirely. Initialize off the cluster applier thread.
+                threadPool.executor(ThreadPool.Names.REFRESH).execute(new AbstractRunnable() {
+                    @Override
+                    public void onFailure(Exception e) {
+                        if (e instanceof AlreadyClosedException || state == IndexShardState.CLOSED) {
+                            logger.debug("engine closed while initializing warm refresh checkpoint", e);
+                        } else {
+                            logger.warn("failed to initialize warm refresh checkpoint", e);
+                        }
+                    }
+
+                    @Override
+                    protected void doRun() {
+                        if (getEngineOrNull() == engineOrNull
+                            && indexSettings.isWarmReplicaReadsEnabled()
+                            && routingEntry().primary()
+                            && replicationTracker.getLatestRefreshCheckpoint() == null) {
+                            engineOrNull.refresh("warm_replica_reads_enabled");
+                        }
+                    }
+                });
+            }
     }
 
     private void turnOffTranslogRetention() {
@@ -3467,6 +3516,19 @@ public class IndexShard extends AbstractIndexShardComponent implements IndicesCl
      */
     public Set<SegmentReplicationShardStats> getReplicationStatsForTrackedReplicas() {
         return replicationTracker.getSegmentReplicationStats();
+    }
+
+    /**
+     * The set of allocation ids (primary plus caught-up in-sync replicas) that may serve a search as
+     * fresh as this primary. Computed on the primary; see {@link ReplicationTracker#getEligibleAllocationIds()}.
+     */
+    public Set<String> getEligibleAllocationIds() {
+        if (routingEntry().primary() == false
+            || indexSettings.isWarmIndex() == false
+            || indexSettings.isWarmReplicaReadsEnabled() == false) {
+            return Collections.emptySet();
+        }
+        return replicationTracker.getEligibleAllocationIds();
     }
 
     public ReplicationStats getReplicationStats() {
@@ -4251,6 +4313,11 @@ public class IndexShard extends AbstractIndexShardComponent implements IndicesCl
         internalRefreshListener.add(new RefreshMetricUpdater(refreshMetric));
         if (indexSettings.isSegRepEnabledOrRemoteNode()) {
             internalRefreshListener.add(new ReplicationCheckpointUpdater());
+            if (indexSettings.isWarmIndex() && shardRouting.primary()) {
+                // Record the primary's refreshed checkpoint before RemoteStoreRefreshListener uploads segments,
+                // so replicas remain ineligible while segment upload and replication are in flight.
+                internalRefreshListener.add(new WarmRefreshCheckpointUpdater());
+            }
         }
         if (this.checkpointPublisher != null && shardRouting.primary() && indexSettings.isSegRepLocalEnabled()) {
             internalRefreshListener.add(new CheckpointRefreshListener(this, this.checkpointPublisher));
@@ -5100,6 +5167,39 @@ public class IndexShard extends AbstractIndexShardComponent implements IndicesCl
                 callingThread = null;
             }
             refreshMetric.inc(System.nanoTime() - currentRefreshStartTime);
+        }
+    }
+
+    /**
+     * Warm-only, primary-only refresh listener that records the primary's live (refreshed) checkpoint on the
+     * {@link ReplicationTracker} when {@code index.warm.replica_reads.enabled} is true.
+     */
+    private class WarmRefreshCheckpointUpdater implements ReferenceManager.RefreshListener {
+        @Override
+        public void beforeRefresh() throws IOException {}
+
+        @Override
+        public void afterRefresh(boolean didRefresh) throws IOException {
+            if (indexSettings.isWarmReplicaReadsEnabled() == false) {
+                replicationTracker.clearLatestRefreshCheckpoint();
+                return;
+            }
+            // Enablement can follow a refresh while disabled, so initialize even if the reader is unchanged.
+            if (didRefresh || replicationTracker.getLatestRefreshCheckpoint() == null) {
+                if (state() == IndexShardState.CLOSED || getEngineOrNull() == null) {
+                    return;
+                }
+                updateRefreshCheckpoint();
+            }
+        }
+    }
+
+    private void updateRefreshCheckpoint() {
+        try (GatedCloseable<SegmentInfos> snapshot = getSegmentInfosSnapshot()) {
+            replicationTracker.setLatestRefreshCheckpoint(computeRefreshCheckpoint(snapshot.get()));
+        } catch (Exception e) {
+            replicationTracker.clearLatestRefreshCheckpoint();
+            logger.warn("Failed to update warm refresh checkpoint; falling back to default search routing.", e);
         }
     }
 

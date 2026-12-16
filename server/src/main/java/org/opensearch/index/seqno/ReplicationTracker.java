@@ -213,6 +213,12 @@ public class ReplicationTracker extends AbstractIndexShardComponent implements L
     volatile ReplicationGroup replicationGroup;
 
     /**
+     * Latest immutable snapshot of caught-up allocation IDs for Writable Warm replica reads, updated under {@code this}
+     * monitor and read without synchronization.
+     */
+    private volatile Set<String> cachedEligibleAllocationIds = Collections.emptySet();
+
+    /**
      * The current retention leases.
      */
     private RetentionLeases retentionLeases = RetentionLeases.EMPTY;
@@ -252,6 +258,15 @@ public class ReplicationTracker extends AbstractIndexShardComponent implements L
     private final Consumer<ReplicationGroup> onReplicationGroupUpdated;
 
     private volatile ReplicationCheckpoint latestReplicationCheckpoint;
+
+    /**
+     * Warm-only, primary-local watermark of the primary's refreshed internal reader when warm replica reads
+     * are enabled. Updated in {@code internalRefreshListener} before {@code RemoteStoreRefreshListener} uploads
+     * segments and publishes checkpoints, and kept separate from {@link #latestReplicationCheckpoint} (which
+     * {@link #startReplicationLagTimers} can overwrite with a published checkpoint). Never published to replicas;
+     * {@code null} when warm replica reads are disabled.
+     */
+    private volatile ReplicationCheckpoint latestRefreshCheckpoint;
 
     private final Function<String, Boolean> isShardOnRemoteEnabledNode;
 
@@ -962,6 +977,12 @@ public class ReplicationTracker extends AbstractIndexShardComponent implements L
             assert checkpoints.get(aId) != null : "aId [" + aId + "] is pending in sync but isn't tracked";
         }
 
+        assert indexSettings.isWarmIndex() == false || cachedEligibleAllocationIds.equals(computeEligibleAllocationIds())
+            : "cached eligible allocation ids out of sync: expected: "
+                + computeEligibleAllocationIds()
+                + " but was: "
+                + cachedEligibleAllocationIds;
+
         if (primaryMode && indexSettings.isSoftDeleteEnabled() && hasAllPeerRecoveryRetentionLeases
         // Skip assertion if createMissingPeerRecoveryRetentionLeases has not yet run after activating primary context
         // This is required since during an ongoing remote store migration,
@@ -1097,6 +1118,7 @@ public class ReplicationTracker extends AbstractIndexShardComponent implements L
         assert Thread.holdsLock(this);
         ReplicationGroup newReplicationGroup = calculateReplicationGroup();
         replicationGroup = newReplicationGroup;
+        refreshEligibleAllocationIds();
         onReplicationGroupUpdated.accept(newReplicationGroup);
     }
 
@@ -1231,6 +1253,7 @@ public class ReplicationTracker extends AbstractIndexShardComponent implements L
             )
         );
         cps.visibleReplicationCheckpoint = visibleCheckpoint;
+        refreshEligibleAllocationIds();
         assert invariant();
     }
 
@@ -1250,6 +1273,39 @@ public class ReplicationTracker extends AbstractIndexShardComponent implements L
 
     public ReplicationCheckpoint getLatestReplicationCheckpoint() {
         return this.latestReplicationCheckpoint;
+    }
+
+    /**
+     * Record the primary's live (refreshed) checkpoint for Writable Warm replica-read eligibility. Advances
+     * monotonically and is local to the primary (never published). See {@link #latestRefreshCheckpoint}.
+     */
+    public synchronized void setLatestRefreshCheckpoint(ReplicationCheckpoint checkpoint) {
+        assert indexSettings.isSegRepEnabledOrRemoteNode();
+        if (checkpoint.isAheadOf(latestRefreshCheckpoint)) {
+            this.latestRefreshCheckpoint = checkpoint;
+            refreshEligibleAllocationIds();
+        }
+        assert invariant();
+    }
+
+    public ReplicationCheckpoint getLatestRefreshCheckpoint() {
+        return this.latestRefreshCheckpoint;
+    }
+
+    /**
+     * Clear the primary's live refresh checkpoint when it cannot be updated reliably or replica reads are disabled.
+     */
+    public void clearLatestRefreshCheckpoint() {
+        if (latestRefreshCheckpoint == null && cachedEligibleAllocationIds.isEmpty()) {
+            return;
+        }
+        synchronized (this) {
+            if (latestRefreshCheckpoint != null) {
+                this.latestRefreshCheckpoint = null;
+                refreshEligibleAllocationIds();
+            }
+            assert invariant();
+        }
     }
 
     // skip any shard that is a relocating primary or search only replica (not tracked by primary)
@@ -1372,6 +1428,59 @@ public class ReplicationTracker extends AbstractIndexShardComponent implements L
     }
 
     /**
+     * Compute the set of allocation ids that may serve a search as fresh as this primary: the primary
+     * itself plus every in-sync replica whose last reported (visible) checkpoint is not behind the
+     * primary's latest checkpoint. Used by Writable Warm replica reads to offload searches to replicas
+     * without serving stale results. Returns an empty set when this shard is not in primary mode.
+     *
+     * <p>For Writable Warm the freshness bar is the primary's refreshed internal-reader checkpoint
+     * ({@link #latestRefreshCheckpoint}), so a replica is eligible only when its applied checkpoint is not behind
+     * that watermark. Under active indexing, primary refresh advances ahead of remote segment upload
+     * and replica replication, so lagging replicas fall out of the eligible set and reads route to the primary;
+     * once replication catches up, replicas become eligible again. Returns an empty set when no refresh checkpoint
+     * is tracked so callers fall back to default routing.
+     *
+     * <p>Returns an immutable volatile snapshot updated under {@code this} monitor so callers on transport threads can
+     * read it without acquiring the tracker lock.
+     */
+    public Set<String> getEligibleAllocationIds() {
+        assert indexSettings.isWarmIndex() : "eligible copies are only computed for warm indices";
+        return cachedEligibleAllocationIds;
+    }
+
+    private Set<String> computeEligibleAllocationIds() {
+        if (indexSettings.isWarmIndex() == false || primaryMode == false) {
+            return Collections.emptySet();
+        }
+        final ReplicationCheckpoint latest = latestRefreshCheckpoint;
+        if (latest == null) {
+            return Collections.emptySet();
+        }
+        final Set<String> eligible = new HashSet<>();
+        eligible.add(shardAllocationId);
+        for (Map.Entry<String, CheckpointState> entry : checkpoints.entrySet()) {
+            if (entry.getKey().equals(shardAllocationId)) {
+                continue;
+            }
+            final CheckpointState cps = entry.getValue();
+            if (cps.inSync && cps.visibleReplicationCheckpoint != null && latest.isAheadOf(cps.visibleReplicationCheckpoint) == false) {
+                eligible.add(entry.getKey());
+            }
+        }
+        return Set.copyOf(eligible);
+    }
+
+    private void refreshEligibleAllocationIds() {
+        assert Thread.holdsLock(this);
+        if (indexSettings.isWarmIndex()) {
+            final Set<String> next = computeEligibleAllocationIds();
+            if (next.equals(cachedEligibleAllocationIds) == false) {
+                cachedEligibleAllocationIds = next;
+            }
+        }
+    }
+
+    /**
      * Initializes the global checkpoint tracker in primary mode (see {@link #primaryMode}. Called on primary activation or promotion.
      */
     public synchronized void activatePrimaryMode(final long localCheckpoint) {
@@ -1386,6 +1495,7 @@ public class ReplicationTracker extends AbstractIndexShardComponent implements L
                 + " when activating primary";
         assert localCheckpoint >= SequenceNumbers.NO_OPS_PERFORMED;
         primaryMode = true;
+        refreshEligibleAllocationIds();
         updateLocalCheckpoint(shardAllocationId, checkpoints.get(shardAllocationId), localCheckpoint);
         updateGlobalCheckpointOnPrimary();
 
@@ -1810,6 +1920,7 @@ public class ReplicationTracker extends AbstractIndexShardComponent implements L
         primaryMode = false;
         handoffInProgress = false;
         relocated = true;
+        refreshEligibleAllocationIds();
         // forget all checkpoint information
         checkpoints.forEach((key, cps) -> {
             cps.localCheckpoint = SequenceNumbers.UNASSIGNED_SEQ_NO;

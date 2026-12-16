@@ -81,6 +81,7 @@ import org.opensearch.common.lease.Releasables;
 import org.opensearch.common.settings.IndexScopedSettings;
 import org.opensearch.common.settings.Settings;
 import org.opensearch.common.unit.TimeValue;
+import org.opensearch.common.util.FeatureFlags;
 import org.opensearch.common.util.concurrent.AbstractRunnable;
 import org.opensearch.common.util.concurrent.AtomicArray;
 import org.opensearch.common.util.concurrent.ConcurrentCollections;
@@ -95,6 +96,7 @@ import org.opensearch.core.xcontent.MediaTypeRegistry;
 import org.opensearch.core.xcontent.NamedXContentRegistry;
 import org.opensearch.core.xcontent.XContentBuilder;
 import org.opensearch.env.NodeEnvironment;
+import org.opensearch.index.IndexModule;
 import org.opensearch.index.IndexSettings;
 import org.opensearch.index.codec.CodecService;
 import org.opensearch.index.engine.CommitStats;
@@ -5232,5 +5234,82 @@ public class IndexShardTests extends IndexShardTestCase {
         assertEquals(remoteSegmentTransferTracker.getUploadBytesFailed(), remoteSegmentStats.getUploadBytesFailed());
         assertTrue(remoteSegmentStats.getTotalRejections() > 0);
         assertEquals(remoteSegmentTransferTracker.getRejectionCount(), remoteSegmentStats.getTotalRejections());
+    }
+
+    private static Settings createWarmSegRepPrimarySettings() {
+        return Settings.builder()
+            .put(IndexMetadata.SETTING_VERSION_CREATED, Version.CURRENT)
+            .put(IndexMetadata.SETTING_REPLICATION_TYPE, ReplicationType.SEGMENT)
+            .put(IndexModule.IS_WARM_INDEX_SETTING.getKey(), true)
+            .build();
+    }
+
+    @LockFeatureFlag(FeatureFlags.WRITABLE_WARM_INDEX_EXPERIMENTAL_FLAG)
+    public void testWarmRefreshCheckpointTrackingFollowsIndexSetting() throws Exception {
+        IndexShard shard = newStartedShard(true, createWarmSegRepPrimarySettings(), new InternalEngineFactory());
+        try {
+            final Engine engine = shard.getEngine();
+            final ReplicationTracker tracker = shard.getReplicationTracker();
+            final IndexMetadata metadata = shard.indexSettings().getIndexMetadata();
+            indexDoc(shard, "_doc", "0");
+            shard.refresh("replica reads disabled");
+            assertNull(tracker.getLatestRefreshCheckpoint());
+            assertTrue(shard.getEligibleAllocationIds().isEmpty());
+            assertFalse(engine.refreshNeeded());
+            assertFalse("steady-state scheduled refresh should be skipped", shard.scheduledRefresh());
+
+            final IndexMetadata enabled = IndexMetadata.builder(metadata)
+                .settings(Settings.builder().put(metadata.getSettings()).put(IndexSettings.INDEX_WARM_REPLICA_READS_ENABLED.getKey(), true))
+                .build();
+            shard.indexSettings().updateIndexMetadata(enabled);
+            shard.onSettingsChanged();
+            assertBusy(() -> assertNotNull("enablement should initialize tracking on an idle shard", tracker.getLatestRefreshCheckpoint()));
+            final long versionBefore = tracker.getLatestRefreshCheckpoint().getSegmentInfosVersion();
+
+            indexDoc(shard, "_doc", "1");
+            shard.refresh("replica reads enabled");
+            assertThat(tracker.getLatestRefreshCheckpoint().getSegmentInfosVersion(), greaterThan(versionBefore));
+            assertTrue(
+                "refresh checkpoints should not materialize segment file metadata",
+                tracker.getLatestRefreshCheckpoint().getMetadataMap().isEmpty()
+            );
+
+            shard.indexSettings().updateIndexMetadata(metadata);
+            shard.onSettingsChanged();
+            assertTrue("disabled shards must not expose old eligibility", shard.getEligibleAllocationIds().isEmpty());
+            assertNull("disabling should clear tracking without a refresh", tracker.getLatestRefreshCheckpoint());
+
+            indexDoc(shard, "_doc", "2");
+            shard.refresh("replica reads disabled again");
+            assertNull(tracker.getLatestRefreshCheckpoint());
+            shard.flush(new FlushRequest().force(true).waitIfOngoing(true));
+            assertNull("flush must not re-enable refresh tracking", tracker.getLatestRefreshCheckpoint());
+
+            shard.refresh("establish idle state while replica reads are disabled");
+            assertNull(tracker.getLatestRefreshCheckpoint());
+            shard.indexSettings().updateIndexMetadata(enabled);
+            assertFalse(engine.refreshNeeded());
+            assertFalse(shard.scheduledRefresh());
+            shard.onSettingsChanged();
+            assertBusy(() -> assertNotNull(tracker.getLatestRefreshCheckpoint()));
+            assertSame(engine, shard.getEngine());
+        } finally {
+            closeShards(shard);
+        }
+    }
+
+    @LockFeatureFlag(FeatureFlags.WRITABLE_WARM_INDEX_EXPERIMENTAL_FLAG)
+    public void testWarmRefreshCheckpointInitializedOnEngineOpen() throws Exception {
+        final Settings settings = Settings.builder()
+            .put(createWarmSegRepPrimarySettings())
+            .put(IndexSettings.INDEX_WARM_REPLICA_READS_ENABLED.getKey(), true)
+            .build();
+        IndexShard shard = newStartedShard(true, settings, new InternalEngineFactory());
+        try {
+            assertBusy(() -> assertNotNull(shard.getReplicationTracker().getLatestRefreshCheckpoint()));
+            assertTrue(shard.getEligibleAllocationIds().contains(shard.routingEntry().allocationId().getId()));
+        } finally {
+            closeShards(shard);
+        }
     }
 }

@@ -49,6 +49,7 @@ import org.opensearch.common.util.set.Sets;
 import org.opensearch.core.action.ActionListener;
 import org.opensearch.core.common.io.stream.StreamInput;
 import org.opensearch.core.index.shard.ShardId;
+import org.opensearch.index.IndexModule;
 import org.opensearch.index.IndexSettings;
 import org.opensearch.index.SegmentReplicationShardStats;
 import org.opensearch.index.store.StoreFileMetadata;
@@ -68,9 +69,12 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.BrokenBarrierException;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.CyclicBarrier;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BiConsumer;
 import java.util.function.Consumer;
 import java.util.function.Function;
@@ -95,6 +99,93 @@ public class ReplicationTrackerTests extends ReplicationTrackerTestCase {
     public void testEmptyShards() {
         final ReplicationTracker tracker = newTracker(AllocationId.newInitializing());
         assertThat(tracker.getGlobalCheckpoint(), equalTo(UNASSIGNED_SEQ_NO));
+    }
+
+    public void testEligibleAllocationIdsLifecycleAndRelocationHandoff() {
+        final Settings settings = Settings.builder()
+            .put(SETTING_REPLICATION_TYPE, ReplicationType.SEGMENT)
+            .put(IndexModule.IS_WARM_INDEX_SETTING.getKey(), true)
+            .build();
+        final AllocationId primaryId = AllocationId.newInitializing();
+        final AllocationId replicaId = AllocationId.newInitializing();
+        final ShardId shardId = new ShardId("test", "_na_", 0);
+        final ReplicationTracker tracker = newTracker(primaryId, settings);
+        assertTrue(tracker.getEligibleAllocationIds().isEmpty());
+
+        tracker.updateFromClusterManager(1L, Set.of(primaryId.getId()), routingTable(Set.of(replicaId), primaryId));
+        assertTrue(tracker.getEligibleAllocationIds().isEmpty());
+
+        tracker.activatePrimaryMode(NO_OPS_PERFORMED);
+        markAsTrackingAndInSyncQuietly(tracker, replicaId.getId(), NO_OPS_PERFORMED);
+        assertTrue(tracker.getEligibleAllocationIds().isEmpty());
+
+        final ReplicationCheckpoint cp3 = new ReplicationCheckpoint(
+            tracker.shardId(),
+            tracker.getOperationPrimaryTerm(),
+            1L,
+            3L,
+            Codec.getDefault().getName()
+        );
+        final ReplicationCheckpoint cp5 = new ReplicationCheckpoint(
+            tracker.shardId(),
+            tracker.getOperationPrimaryTerm(),
+            2L,
+            5L,
+            Codec.getDefault().getName()
+        );
+        final ReplicationCheckpoint cp6 = new ReplicationCheckpoint(
+            tracker.shardId(),
+            tracker.getOperationPrimaryTerm(),
+            3L,
+            6L,
+            Codec.getDefault().getName()
+        );
+        tracker.setLatestRefreshCheckpoint(cp5);
+        tracker.updateVisibleCheckpointForShard(replicaId.getId(), cp3);
+        assertEquals(Set.of(primaryId.getId()), tracker.getEligibleAllocationIds());
+
+        tracker.updateVisibleCheckpointForShard(replicaId.getId(), cp5);
+        assertEquals(Set.of(primaryId.getId(), replicaId.getId()), tracker.getEligibleAllocationIds());
+
+        tracker.setLatestRefreshCheckpoint(cp6);
+        assertEquals(Set.of(primaryId.getId()), tracker.getEligibleAllocationIds());
+
+        tracker.clearLatestRefreshCheckpoint();
+        assertTrue(tracker.getEligibleAllocationIds().isEmpty());
+
+        tracker.setLatestRefreshCheckpoint(cp6);
+        tracker.updateVisibleCheckpointForShard(replicaId.getId(), cp6);
+        assertEquals(Set.of(primaryId.getId(), replicaId.getId()), tracker.getEligibleAllocationIds());
+
+        final AllocationId relocatingPrimaryId = AllocationId.newRelocation(primaryId);
+        final ShardRouting relocatingPrimary = TestShardRouting.newShardRouting(
+            shardId,
+            nodeIdFromAllocationId(relocatingPrimaryId),
+            nodeIdFromAllocationId(AllocationId.newInitializing(relocatingPrimaryId.getRelocationId())),
+            true,
+            ShardRoutingState.RELOCATING,
+            relocatingPrimaryId
+        );
+        final ShardRouting startedReplica = TestShardRouting.newShardRouting(
+            shardId,
+            nodeIdFromAllocationId(replicaId),
+            null,
+            false,
+            ShardRoutingState.STARTED,
+            replicaId
+        );
+        final IndexShardRoutingTable relocatingTable = new IndexShardRoutingTable.Builder(shardId).addShard(relocatingPrimary)
+            .addShard(startedReplica)
+            .build();
+        addPeerRecoveryRetentionLease(tracker, relocatingPrimaryId.getRelocationId());
+        tracker.updateFromClusterManager(2L, Set.of(relocatingPrimaryId.getId(), replicaId.getId()), relocatingTable);
+        markAsTrackingAndInSyncQuietly(tracker, relocatingPrimaryId.getRelocationId(), NO_OPS_PERFORMED);
+        tracker.updateGlobalCheckpointForShard(relocatingPrimaryId.getRelocationId(), tracker.getGlobalCheckpoint());
+        assertEquals(Set.of(primaryId.getId(), replicaId.getId()), tracker.getEligibleAllocationIds());
+
+        tracker.startRelocationHandoff(relocatingPrimaryId.getRelocationId());
+        tracker.completeRelocationHandoff();
+        assertTrue(tracker.getEligibleAllocationIds().isEmpty());
     }
 
     private Map<AllocationId, Long> randomAllocationsWithLocalCheckpoints(int min, int max) {
@@ -1916,6 +2007,124 @@ public class ReplicationTrackerTests extends ReplicationTrackerTestCase {
         for (SegmentReplicationShardStats shardStat : groupStats) {
             assertEquals(0, shardStat.getCheckpointsBehindCount());
             assertEquals(0L, shardStat.getBytesBehindCount());
+        }
+    }
+
+    public void testWarmEligibilityIsUnavailableAfterRefreshCheckpointIsCleared() {
+        Settings settings = Settings.builder()
+            .put(SETTING_REPLICATION_TYPE, ReplicationType.SEGMENT)
+            .put(IndexModule.IS_WARM_INDEX_SETTING.getKey(), true)
+            .build();
+        final AllocationId primaryId = AllocationId.newInitializing();
+        final AllocationId replicaId = AllocationId.newInitializing();
+        final ReplicationTracker tracker = newTracker(primaryId, settings);
+        tracker.updateFromClusterManager(randomNonNegativeLong(), Set.of(primaryId.getId()), routingTable(Set.of(replicaId), primaryId));
+        tracker.activatePrimaryMode(NO_OPS_PERFORMED);
+        markAsTrackingAndInSyncQuietly(tracker, replicaId.getId(), NO_OPS_PERFORMED);
+
+        assertTrue(tracker.getEligibleAllocationIds().isEmpty());
+
+        final ReplicationCheckpoint checkpoint = new ReplicationCheckpoint(
+            tracker.shardId(),
+            tracker.getOperationPrimaryTerm(),
+            1L,
+            1L,
+            Codec.getDefault().getName()
+        );
+        tracker.setLatestRefreshCheckpoint(checkpoint);
+        tracker.updateVisibleCheckpointForShard(replicaId.getId(), checkpoint);
+        assertEquals(Set.of(primaryId.getId(), replicaId.getId()), tracker.getEligibleAllocationIds());
+
+        tracker.clearLatestRefreshCheckpoint();
+        assertTrue(tracker.getEligibleAllocationIds().isEmpty());
+    }
+
+    public void testClearLatestRefreshCheckpointFastPathAndEmptyCacheReset() throws Exception {
+        final Settings settings = Settings.builder()
+            .put(SETTING_REPLICATION_TYPE, ReplicationType.SEGMENT)
+            .put(IndexModule.IS_WARM_INDEX_SETTING.getKey(), true)
+            .build();
+        final AllocationId primaryId = AllocationId.newInitializing();
+        final AllocationId replicaId = AllocationId.newInitializing();
+        final ReplicationTracker tracker = newTracker(primaryId, settings);
+        final ReplicationCheckpoint cp1 = new ReplicationCheckpoint(
+            tracker.shardId(),
+            tracker.getOperationPrimaryTerm(),
+            1L,
+            1L,
+            Codec.getDefault().getName()
+        );
+
+        // Already clear: returns without acquiring the tracker monitor.
+        assertClearLatestRefreshCheckpointDoesNotAcquireLock(tracker);
+
+        // Non-null checkpoint with empty cache (before primary mode) still takes the slow path and clears it.
+        tracker.setLatestRefreshCheckpoint(cp1);
+        assertSame(Collections.emptySet(), tracker.getEligibleAllocationIds());
+        tracker.clearLatestRefreshCheckpoint();
+        assertNull(tracker.getLatestRefreshCheckpoint());
+        assertClearLatestRefreshCheckpointDoesNotAcquireLock(tracker);
+
+        // Replication updates while disabled keep the shared empty singleton and lock-free fast path.
+        tracker.updateFromClusterManager(1L, Set.of(primaryId.getId()), routingTable(Set.of(replicaId), primaryId));
+        tracker.activatePrimaryMode(NO_OPS_PERFORMED);
+        markAsTrackingAndInSyncQuietly(tracker, replicaId.getId(), NO_OPS_PERFORMED);
+        tracker.updateVisibleCheckpointForShard(replicaId.getId(), cp1);
+        assertSame(Collections.emptySet(), tracker.getEligibleAllocationIds());
+        assertClearLatestRefreshCheckpointDoesNotAcquireLock(tracker);
+
+        // Enabling refresh tracking populates eligibility; unchanged updates keep the same snapshot reference,
+        // and clearing resets both fields and restores the lock-free fast path.
+        tracker.setLatestRefreshCheckpoint(cp1);
+        final Set<String> snapshot = tracker.getEligibleAllocationIds();
+        assertEquals(Set.of(primaryId.getId(), replicaId.getId()), snapshot);
+        tracker.updateVisibleCheckpointForShard(replicaId.getId(), cp1);
+        assertSame("unchanged eligible set must not replace cached snapshot", snapshot, tracker.getEligibleAllocationIds());
+        tracker.clearLatestRefreshCheckpoint();
+        assertNull(tracker.getLatestRefreshCheckpoint());
+        assertSame(Collections.emptySet(), tracker.getEligibleAllocationIds());
+        assertClearLatestRefreshCheckpointDoesNotAcquireLock(tracker);
+    }
+
+    private static void assertClearLatestRefreshCheckpointDoesNotAcquireLock(ReplicationTracker tracker) throws Exception {
+        final CountDownLatch lockHeld = new CountDownLatch(1);
+        final CountDownLatch releaseLock = new CountDownLatch(1);
+        final CountDownLatch callerDone = new CountDownLatch(1);
+        final AtomicReference<Throwable> callerFailure = new AtomicReference<>();
+        final Thread holder = new Thread(() -> {
+            synchronized (tracker) {
+                lockHeld.countDown();
+                try {
+                    releaseLock.await();
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
+            }
+        }, "replication-tracker-lock-holder");
+        final Thread caller = new Thread(() -> {
+            try {
+                tracker.clearLatestRefreshCheckpoint();
+            } catch (Throwable t) {
+                callerFailure.set(t);
+            } finally {
+                callerDone.countDown();
+            }
+        }, "clear-refresh-checkpoint-probe");
+        holder.start();
+        try {
+            assertTrue(lockHeld.await(5, TimeUnit.SECONDS));
+            caller.start();
+            assertTrue(
+                "clearLatestRefreshCheckpoint must not block on tracker lock when already clear",
+                callerDone.await(5, TimeUnit.SECONDS)
+            );
+            assertNull("probe must complete without throwing", callerFailure.get());
+        } finally {
+            releaseLock.countDown();
+            caller.join(TimeUnit.SECONDS.toMillis(5));
+            holder.join(TimeUnit.SECONDS.toMillis(5));
+            assertFalse(caller.isAlive());
+            assertFalse(holder.isAlive());
         }
     }
 

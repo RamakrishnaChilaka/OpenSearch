@@ -45,6 +45,7 @@ import org.opensearch.cluster.node.DiscoveryNodeFilters;
 import org.opensearch.cluster.routing.allocation.IndexMetadataUpdater;
 import org.opensearch.cluster.routing.allocation.decider.ShardsLimitAllocationDecider;
 import org.opensearch.common.Nullable;
+import org.opensearch.common.annotation.ExperimentalApi;
 import org.opensearch.common.annotation.PublicApi;
 import org.opensearch.common.collect.MapBuilder;
 import org.opensearch.common.compress.CompressedXContent;
@@ -69,6 +70,7 @@ import org.opensearch.core.xcontent.XContentBuilder;
 import org.opensearch.core.xcontent.XContentParser;
 import org.opensearch.gateway.MetadataStateFormat;
 import org.opensearch.index.IndexModule;
+import org.opensearch.index.IndexSettings;
 import org.opensearch.index.mapper.MapperService;
 import org.opensearch.index.seqno.SequenceNumbers;
 import org.opensearch.indices.pollingingest.IngestionErrorStrategy;
@@ -991,6 +993,8 @@ public class IndexMetadata implements Diffable<IndexMetadata>, ToXContentFragmen
     private final Map<String, RolloverInfo> rolloverInfos;
     private final boolean isSystem;
     private final boolean isRemoteSnapshot;
+    private final boolean isWarmIndex;
+    private final boolean isWarmReplicaReadsEnabled;
 
     private final int indexTotalShardsPerNodeLimit;
     private final int indexTotalPrimaryShardsPerNodeLimit;
@@ -1066,6 +1070,8 @@ public class IndexMetadata implements Diffable<IndexMetadata>, ToXContentFragmen
         this.rolloverInfos = Collections.unmodifiableMap(rolloverInfos);
         this.isSystem = isSystem;
         this.isRemoteSnapshot = IndexModule.Type.REMOTE_SNAPSHOT.match(this.settings);
+        this.isWarmIndex = parseWarmIndexFlag(this.settings);
+        this.isWarmReplicaReadsEnabled = this.isWarmIndex && parseWarmReplicaReadsEnabled(this.settings);
         this.indexTotalShardsPerNodeLimit = indexTotalShardsPerNodeLimit;
         this.indexTotalPrimaryShardsPerNodeLimit = indexTotalPrimaryShardsPerNodeLimit;
         this.isAppendOnlyIndex = isAppendOnlyIndex;
@@ -1119,6 +1125,44 @@ public class IndexMetadata implements Diffable<IndexMetadata>, ToXContentFragmen
      **/
     public long primaryTerm(int shardId) {
         return this.primaryTerms[shardId];
+    }
+
+    /**
+     * Returns {@code true} when this index has {@link IndexModule#IS_WARM_INDEX_SETTING} enabled.
+     *
+     * @opensearch.experimental
+     */
+    @ExperimentalApi
+    public boolean isWarmIndex() {
+        return isWarmIndex;
+    }
+
+    /**
+     * Returns {@code true} when this index is a Writable Warm index with
+     * {@link IndexSettings#INDEX_WARM_REPLICA_READS_ENABLED} enabled.
+     *
+     * @opensearch.experimental
+     */
+    @ExperimentalApi
+    public boolean isWarmReplicaReadsEnabled() {
+        return isWarmReplicaReadsEnabled;
+    }
+
+    private static boolean parseWarmIndexFlag(Settings settings) {
+        try {
+            return IndexModule.IS_WARM_INDEX_SETTING.get(settings);
+        } catch (IllegalArgumentException e) {
+            // IndexMetadata may be constructed from unvalidated settings in tests or legacy states; treat invalid as non-warm.
+            return false;
+        }
+    }
+
+    private static boolean parseWarmReplicaReadsEnabled(Settings settings) {
+        try {
+            return IndexSettings.INDEX_WARM_REPLICA_READS_ENABLED.get(settings);
+        } catch (IllegalArgumentException e) {
+            return false;
+        }
     }
 
     /**

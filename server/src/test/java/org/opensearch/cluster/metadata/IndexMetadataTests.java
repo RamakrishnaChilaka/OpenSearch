@@ -57,6 +57,8 @@ import org.opensearch.core.xcontent.MediaTypeRegistry;
 import org.opensearch.core.xcontent.NamedXContentRegistry;
 import org.opensearch.core.xcontent.XContentBuilder;
 import org.opensearch.core.xcontent.XContentParser;
+import org.opensearch.index.IndexModule;
+import org.opensearch.index.IndexSettings;
 import org.opensearch.indices.IndicesModule;
 import org.opensearch.test.OpenSearchTestCase;
 import org.junit.Before;
@@ -685,5 +687,84 @@ public class IndexMetadataTests extends OpenSearchTestCase {
             () -> { IndexMetadata.INDEX_REMOTE_STORE_SEGMENT_PATH_PREFIX.get(colonSettings); }
         );
         assertTrue(e.getMessage().contains("cannot contain path separators"));
+    }
+
+    public void testIsWarmIndexAndWarmReplicaReadsEnabled() throws IOException {
+        final IndexMetadata warm = IndexMetadata.builder("warm-idx")
+            .settings(
+                Settings.builder()
+                    .put(IndexMetadata.SETTING_VERSION_CREATED, Version.CURRENT)
+                    .put(IndexMetadata.SETTING_NUMBER_OF_SHARDS, 2)
+                    .put(IndexMetadata.SETTING_NUMBER_OF_REPLICAS, 1)
+                    .put(IndexModule.IS_WARM_INDEX_SETTING.getKey(), true)
+            )
+            .primaryTerm(0, 7L)
+            .primaryTerm(1, 9L)
+            .build();
+        assertTrue(warm.isWarmIndex());
+        assertFalse(warm.isWarmReplicaReadsEnabled());
+
+        // Round-trip via Writeable preserves transient warm flags.
+        try (BytesStreamOutput out = new BytesStreamOutput()) {
+            warm.writeTo(out);
+            try (StreamInput in = out.bytes().streamInput()) {
+                final IndexMetadata roundTripped = IndexMetadata.readFrom(in);
+                assertTrue(roundTripped.isWarmIndex());
+                assertFalse(roundTripped.isWarmReplicaReadsEnabled());
+            }
+        }
+
+        // Invalid boolean string falls back safely to false.
+        final IndexMetadata invalidWarm = IndexMetadata.builder("invalid-warm")
+            .settings(
+                Settings.builder()
+                    .put(IndexMetadata.SETTING_VERSION_CREATED, Version.CURRENT)
+                    .put(IndexMetadata.SETTING_NUMBER_OF_SHARDS, 1)
+                    .put(IndexMetadata.SETTING_NUMBER_OF_REPLICAS, 0)
+                    .put(IndexModule.IS_WARM_INDEX_SETTING.getKey(), "not-a-bool")
+            )
+            .build();
+        assertFalse(invalidWarm.isWarmIndex());
+        assertFalse(invalidWarm.isWarmReplicaReadsEnabled());
+
+        // isWarmReplicaReadsEnabled() is true only when warm + index.warm.replica_reads.enabled=true.
+        final IndexMetadata warmWithReads = IndexMetadata.builder("warm-reads-idx")
+            .settings(
+                Settings.builder()
+                    .put(IndexMetadata.SETTING_VERSION_CREATED, Version.CURRENT)
+                    .put(IndexMetadata.SETTING_NUMBER_OF_SHARDS, 2)
+                    .put(IndexMetadata.SETTING_NUMBER_OF_REPLICAS, 1)
+                    .put(IndexModule.IS_WARM_INDEX_SETTING.getKey(), true)
+                    .put(IndexSettings.INDEX_WARM_REPLICA_READS_ENABLED.getKey(), true)
+            )
+            .build();
+        assertTrue(warmWithReads.isWarmIndex());
+        assertTrue(warmWithReads.isWarmReplicaReadsEnabled());
+
+        final IndexMetadata hotWithReads = IndexMetadata.builder("hot-reads-idx")
+            .settings(
+                Settings.builder()
+                    .put(IndexMetadata.SETTING_VERSION_CREATED, Version.CURRENT)
+                    .put(IndexMetadata.SETTING_NUMBER_OF_SHARDS, 1)
+                    .put(IndexMetadata.SETTING_NUMBER_OF_REPLICAS, 1)
+                    .put(IndexModule.IS_WARM_INDEX_SETTING.getKey(), false)
+                    .put(IndexSettings.INDEX_WARM_REPLICA_READS_ENABLED.getKey(), true)
+            )
+            .build();
+        assertFalse(hotWithReads.isWarmIndex());
+        assertFalse(hotWithReads.isWarmReplicaReadsEnabled());
+
+        final IndexMetadata invalidWarmReads = IndexMetadata.builder("invalid-warm-reads")
+            .settings(
+                Settings.builder()
+                    .put(IndexMetadata.SETTING_VERSION_CREATED, Version.CURRENT)
+                    .put(IndexMetadata.SETTING_NUMBER_OF_SHARDS, 1)
+                    .put(IndexMetadata.SETTING_NUMBER_OF_REPLICAS, 1)
+                    .put(IndexModule.IS_WARM_INDEX_SETTING.getKey(), true)
+                    .put(IndexSettings.INDEX_WARM_REPLICA_READS_ENABLED.getKey(), "not-a-bool")
+            )
+            .build();
+        assertTrue(invalidWarmReads.isWarmIndex());
+        assertFalse(invalidWarmReads.isWarmReplicaReadsEnabled());
     }
 }

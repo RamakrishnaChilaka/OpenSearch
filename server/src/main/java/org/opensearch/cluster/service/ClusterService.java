@@ -59,6 +59,7 @@ import org.opensearch.threadpool.ThreadPool;
 
 import java.util.Collections;
 import java.util.Map;
+import java.util.Objects;
 
 /**
  * Main Cluster Service
@@ -83,7 +84,7 @@ public class ClusterService extends AbstractLifecycleComponent {
 
     private final ClusterName clusterName;
 
-    private final OperationRouting operationRouting;
+    private volatile OperationRouting operationRouting;
 
     private final ClusterSettings clusterSettings;
 
@@ -177,6 +178,21 @@ public class ClusterService extends AbstractLifecycleComponent {
 
     public OperationRouting operationRouting() {
         return operationRouting;
+    }
+
+    /**
+     * Replaces the {@link OperationRouting} instance before this service starts.
+     *
+     * @opensearch.internal
+     */
+    public void setOperationRouting(OperationRouting operationRouting) {
+        Objects.requireNonNull(operationRouting, "operationRouting must not be null");
+        synchronized (lifecycle) {
+            if (lifecycle.initialized() == false) {
+                throw new IllegalStateException("OperationRouting must be set before ClusterService starts");
+            }
+            this.operationRouting = operationRouting;
+        }
     }
 
     /**

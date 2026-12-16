@@ -45,8 +45,11 @@ import org.opensearch.transport.TransportRequestHandler;
 import org.opensearch.transport.TransportService;
 
 import java.io.IOException;
+import java.util.HashMap;
 import java.util.HashSet;
+import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Supplier;
@@ -75,6 +78,7 @@ public class SegmentReplicationSourceService extends AbstractLifecycleComponent 
         public static final String GET_SEGMENT_FILES = "internal:index/shard/replication/get_segment_files";
         public static final String UPDATE_VISIBLE_CHECKPOINT = "internal:index/shard/replication/update_visible_checkpoint";
         public static final String GET_MERGED_SEGMENT_FILES = "internal:index/shard/replication/get_merged_segment_files";
+        public static final String GET_ELIGIBLE_COPIES = "internal:index/shard/replication/get_eligible_copies";
     }
 
     private final OngoingSegmentReplications ongoingSegmentReplications;
@@ -113,6 +117,14 @@ public class SegmentReplicationSourceService extends AbstractLifecycleComponent 
             GetSegmentFilesRequest::new,
             new GetMergedSegmentFilesRequestHandler()
         );
+        // Runs on SAME (like SearchTransportService context handlers) because getEligibleAllocationIds() reads an
+        // immutable volatile snapshot with zero I/O and zero monitor locks, and coordinators cap per-request batches.
+        transportService.registerRequestHandler(
+            Actions.GET_ELIGIBLE_COPIES,
+            ThreadPool.Names.SAME,
+            GetEligibleCopiesRequest::new,
+            new GetEligibleCopiesRequestHandler()
+        );
     }
 
     public SegmentReplicationSourceService(
@@ -121,6 +133,68 @@ public class SegmentReplicationSourceService extends AbstractLifecycleComponent 
         RecoverySettings recoverySettings
     ) {
         this(indicesService, transportService, recoverySettings, new OngoingSegmentReplications(indicesService, recoverySettings));
+    }
+
+    /**
+     * Resolves eligible copy allocation IDs directly from a local primary shard. Shared between
+     * {@link GetEligibleCopiesRequestHandler} and the coordinator local-primary fast path in
+     * {@link WarmEligibilityService}.
+     */
+    @Nullable
+    public static Set<String> resolveLocalEligibleAllocationIds(@Nullable IndicesService indicesService, ShardId shardId) {
+        if (indicesService == null) {
+            return null;
+        }
+        final IndexService indexService = indicesService.indexService(shardId.getIndex());
+        if (indexService == null) {
+            logger.trace("skipping eligible copies lookup for shard [{}] because its index service is unavailable", shardId);
+            return null;
+        }
+        final IndexShard indexShard = indexService.getShardOrNull(shardId.id());
+        if (indexShard == null) {
+            logger.trace("skipping eligible copies lookup for shard [{}] because the shard is unavailable", shardId);
+            return null;
+        }
+        if (indexShard.routingEntry().primary() == false) {
+            logger.trace("skipping eligible copies lookup for shard [{}] because the local shard is not primary", shardId);
+            return null;
+        }
+        final Set<String> eligibleAllocationIds = indexShard.getEligibleAllocationIds();
+        if (eligibleAllocationIds.isEmpty()) {
+            logger.trace("eligible copies are unavailable for shard [{}]; using default routing", shardId);
+            return null;
+        }
+        return eligibleAllocationIds;
+    }
+
+    // Package-private for testing; bounds inline per-request work on ThreadPool.Names.SAME.
+    static final int MAX_SHARDS_PER_ELIGIBLE_REQUEST = 256;
+
+    private class GetEligibleCopiesRequestHandler implements TransportRequestHandler<GetEligibleCopiesRequest> {
+        @Override
+        public void messageReceived(GetEligibleCopiesRequest request, TransportChannel channel, Task task) throws Exception {
+            final List<ShardId> shardIds = request.getShardIds();
+            if (shardIds.size() > MAX_SHARDS_PER_ELIGIBLE_REQUEST) {
+                throw new IllegalArgumentException(
+                    "eligible copies request contains ["
+                        + shardIds.size()
+                        + "] shards, exceeding maximum ["
+                        + MAX_SHARDS_PER_ELIGIBLE_REQUEST
+                        + "]"
+                );
+            }
+            logger.debug("received eligible copies request for shards {}", shardIds);
+            final Map<ShardId, Set<String>> eligibleByShard = new HashMap<>();
+            for (ShardId shardId : shardIds) {
+                final Set<String> eligibleAllocationIds = resolveLocalEligibleAllocationIds(indicesService, shardId);
+                if (eligibleAllocationIds != null) {
+                    eligibleByShard.put(shardId, eligibleAllocationIds);
+                    logger.debug("resolved eligible copies {} for shard [{}]", eligibleAllocationIds, shardId);
+                }
+            }
+            logger.debug("sending eligible copies response {}", eligibleByShard);
+            channel.sendResponse(new GetEligibleCopiesResponse(eligibleByShard));
+        }
     }
 
     private class CheckpointInfoRequestHandler implements TransportRequestHandler<CheckpointInfoRequest> {

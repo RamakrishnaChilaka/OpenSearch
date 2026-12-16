@@ -161,6 +161,10 @@ public class OperationRouting {
         this.useAdaptiveReplicaSelection = useAdaptiveReplicaSelection;
     }
 
+    boolean useAdaptiveReplicaSelection() {
+        return this.useAdaptiveReplicaSelection;
+    }
+
     void setIgnoreAwarenessAttributes(boolean ignoreAwarenessAttributes) {
         this.ignoreAwarenessAttr = ignoreAwarenessAttributes;
     }
@@ -179,6 +183,10 @@ public class OperationRouting {
 
     void setIgnoreWeightedRouting(boolean isWeightedRoundRobinEnabled) {
         this.ignoreWeightedRouting = isWeightedRoundRobinEnabled;
+    }
+
+    boolean ignoreWeightedRouting() {
+        return this.ignoreWeightedRouting;
     }
 
     public boolean isIgnoreAwarenessAttr() {
@@ -324,7 +332,7 @@ public class OperationRouting {
 
     private static final Map<String, Set<String>> EMPTY_ROUTING = Collections.emptyMap();
 
-    private Set<IndexShardRoutingTable> computeTargetedShards(
+    Set<IndexShardRoutingTable> computeTargetedShards(
         ClusterState clusterState,
         String[] concreteIndices,
         @Nullable Map<String, Set<String>> routing
@@ -353,7 +361,7 @@ public class OperationRouting {
         return set;
     }
 
-    private ShardIterator preferenceActiveShardIterator(
+    ShardIterator preferenceActiveShardIterator(
         IndexShardRoutingTable indexShard,
         String localNodeId,
         DiscoveryNodes nodes,

@@ -179,6 +179,16 @@ public final class IndexSettings {
         Property.IndexScope
     );
 
+    /**
+     * Enables routing writable-warm searches to caught-up replicas. Disabled by default.
+     */
+    public static final Setting<Boolean> INDEX_WARM_REPLICA_READS_ENABLED = Setting.boolSetting(
+        "index.warm.replica_reads.enabled",
+        false,
+        Property.IndexScope,
+        Property.Dynamic
+    );
+
     public static final Setting<TimeValue> INDEX_SEARCH_IDLE_AFTER = Setting.timeSetting(
         "index.search.idle.after",
         TimeValue.timeValueSeconds(30),
@@ -820,6 +830,7 @@ public final class IndexSettings {
     private volatile boolean isRemoteStoreEnabled;
     // For warm index we would partially store files in local.
     private final boolean isWarmIndex;
+    private volatile boolean warmReplicaReadsEnabled;
     private volatile TimeValue remoteTranslogUploadBufferInterval;
     private volatile String remoteStoreTranslogRepository;
     private volatile String remoteStoreRepository;
@@ -1037,6 +1048,7 @@ public final class IndexSettings {
         isRemoteStoreEnabled = settings.getAsBoolean(IndexMetadata.SETTING_REMOTE_STORE_ENABLED, false);
 
         isWarmIndex = settings.getAsBoolean(IndexModule.IS_WARM_INDEX_SETTING.getKey(), false);
+        warmReplicaReadsEnabled = INDEX_WARM_REPLICA_READS_ENABLED.get(settings);
 
         remoteStoreTranslogRepository = settings.get(IndexMetadata.SETTING_REMOTE_TRANSLOG_STORE_REPOSITORY);
         remoteTranslogUploadBufferInterval = INDEX_REMOTE_TRANSLOG_BUFFER_INTERVAL_SETTING.get(settings);
@@ -1180,6 +1192,7 @@ public final class IndexSettings {
         scopedSettings.addSettingsUpdateConsumer(MergeSchedulerConfig.AUTO_THROTTLE_SETTING, mergeSchedulerConfig::setAutoThrottle);
         scopedSettings.addSettingsUpdateConsumer(INDEX_TRANSLOG_DURABILITY_SETTING, this::setTranslogDurability);
         scopedSettings.addSettingsUpdateConsumer(INDEX_TRANSLOG_SYNC_INTERVAL_SETTING, this::setTranslogSyncInterval);
+        scopedSettings.addSettingsUpdateConsumer(INDEX_WARM_REPLICA_READS_ENABLED, this::setWarmReplicaReadsEnabled);
         scopedSettings.addSettingsUpdateConsumer(
             INDEX_PUBLISH_REFERENCED_SEGMENTS_INTERVAL_SETTING,
             this::setPublishReferencedSegmentsInterval
@@ -1461,6 +1474,14 @@ public final class IndexSettings {
      */
     public boolean isWarmIndex() {
         return isWarmIndex;
+    }
+
+    public boolean isWarmReplicaReadsEnabled() {
+        return warmReplicaReadsEnabled;
+    }
+
+    private void setWarmReplicaReadsEnabled(boolean enabled) {
+        warmReplicaReadsEnabled = enabled;
     }
 
     /**

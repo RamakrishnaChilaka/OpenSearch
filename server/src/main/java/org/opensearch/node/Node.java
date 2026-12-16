@@ -87,6 +87,7 @@ import org.opensearch.cluster.node.DiscoveryNode;
 import org.opensearch.cluster.node.DiscoveryNodeRole;
 import org.opensearch.cluster.routing.BatchedRerouteService;
 import org.opensearch.cluster.routing.RerouteService;
+import org.opensearch.cluster.routing.WarmReplicaReadOperationRouting;
 import org.opensearch.cluster.routing.allocation.AwarenessReplicaBalance;
 import org.opensearch.cluster.routing.allocation.DiskThresholdMonitor;
 import org.opensearch.cluster.service.ClusterService;
@@ -181,6 +182,7 @@ import org.opensearch.indices.RemoteStoreSettings;
 import org.opensearch.indices.ShardLimitValidator;
 import org.opensearch.indices.SystemIndexDescriptor;
 import org.opensearch.indices.SystemIndices;
+import org.opensearch.indices.WarmReplicaReadSettings;
 import org.opensearch.indices.analysis.AnalysisModule;
 import org.opensearch.indices.breaker.BreakerSettings;
 import org.opensearch.indices.breaker.HierarchyCircuitBreakerService;
@@ -192,6 +194,7 @@ import org.opensearch.indices.replication.SegmentReplicationSourceFactory;
 import org.opensearch.indices.replication.SegmentReplicationSourceService;
 import org.opensearch.indices.replication.SegmentReplicationTargetService;
 import org.opensearch.indices.replication.SegmentReplicator;
+import org.opensearch.indices.replication.WarmEligibilityService;
 import org.opensearch.indices.replication.checkpoint.MergedSegmentPublisher;
 import org.opensearch.indices.replication.checkpoint.PublishMergedSegmentAction;
 import org.opensearch.indices.replication.checkpoint.RemoteStorePublishMergedSegmentAction;
@@ -1548,6 +1551,27 @@ public class Node implements Closeable {
 
             final MappingTransformerRegistry mappingTransformerRegistry = new MappingTransformerRegistry(mapperPlugins, xContentRegistry);
 
+            final WarmEligibilityService warmEligibilityService;
+            if (clusterless == false && FeatureFlags.isEnabled(FeatureFlags.WRITABLE_WARM_INDEX_SETTING)) {
+                final WarmReplicaReadSettings warmReplicaReadSettings = new WarmReplicaReadSettings(
+                    settings,
+                    settingsModule.getClusterSettings()
+                );
+                warmEligibilityService = new WarmEligibilityService(
+                    transportService,
+                    clusterService,
+                    warmReplicaReadSettings,
+                    metricsRegistry,
+                    shardId -> SegmentReplicationSourceService.resolveLocalEligibleAllocationIds(indicesService, shardId)
+                );
+                clusterService.setOperationRouting(
+                    new WarmReplicaReadOperationRouting(settings, settingsModule.getClusterSettings(), warmEligibilityService)
+                );
+                resourcesToClose.add(warmEligibilityService);
+            } else {
+                warmEligibilityService = null;
+            }
+
             modules.add(b -> {
                 b.bind(Node.class).toInstance(this);
                 b.bind(NodeService.class).toInstance(nodeService);
@@ -1628,6 +1652,7 @@ public class Node implements Closeable {
                         );
                     b.bind(SegmentReplicationSourceService.class)
                         .toInstance(new SegmentReplicationSourceService(indicesService, transportService, recoverySettings));
+                    b.bind(WarmEligibilityService.class).toProvider(() -> warmEligibilityService);
                 }
                 b.bind(HttpServerTransport.class).toInstance(httpServerTransport);
                 pluginComponents.stream().forEach(p -> b.bind((Class) p.getClass()).toInstance(p));
@@ -1840,6 +1865,10 @@ public class Node implements Closeable {
         injector.getInstance(PeerRecoverySourceService.class).start();
         injector.getInstance(SegmentReplicationTargetService.class).start();
         injector.getInstance(SegmentReplicationSourceService.class).start();
+        final WarmEligibilityService warmEligibilityService = injector.getInstance(WarmEligibilityService.class);
+        if (warmEligibilityService != null) {
+            warmEligibilityService.start();
+        }
 
         final RemoteClusterStateService remoteClusterStateService = injector.getInstance(RemoteClusterStateService.class);
         if (remoteClusterStateService != null) {
@@ -1975,6 +2004,10 @@ public class Node implements Closeable {
 
         injector.getInstance(ResourceWatcherService.class).close();
         injector.getInstance(HttpServerTransport.class).stop();
+        final WarmEligibilityService warmEligibilityService = injector.getInstance(WarmEligibilityService.class);
+        if (warmEligibilityService != null) {
+            warmEligibilityService.stop();
+        }
 
         injector.getInstance(SnapshotsService.class).stop();
         injector.getInstance(SnapshotShardsService.class).stop();
@@ -2042,6 +2075,10 @@ public class Node implements Closeable {
         toClose.add(() -> stopWatch.stop().start("indices_cluster"));
         toClose.add(injector.getInstance(IndicesClusterStateService.class));
         toClose.add(() -> stopWatch.stop().start("indices"));
+        final WarmEligibilityService warmEligibilityService = injector.getInstance(WarmEligibilityService.class);
+        if (warmEligibilityService != null) {
+            toClose.add(warmEligibilityService);
+        }
         toClose.add(injector.getInstance(IndicesService.class));
         // close filter/fielddata caches after indices
         toClose.add(injector.getInstance(IndicesStore.class));

@@ -10,6 +10,7 @@ package org.opensearch.indices.replication;
 
 import org.apache.lucene.codecs.Codec;
 import org.opensearch.Version;
+import org.opensearch.action.support.PlainActionFuture;
 import org.opensearch.cluster.ClusterChangedEvent;
 import org.opensearch.cluster.node.DiscoveryNode;
 import org.opensearch.cluster.routing.ShardRouting;
@@ -42,9 +43,12 @@ import org.opensearch.transport.TransportService;
 import org.junit.Assert;
 
 import java.io.IOException;
+import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
+import java.util.Set;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicReference;
 
 import static org.opensearch.cluster.metadata.IndexMetadata.INDEX_REPLICATION_TYPE_SETTING;
 import static org.mockito.Mockito.any;
@@ -63,6 +67,7 @@ public class SegmentReplicationSourceServiceTests extends OpenSearchTestCase {
     private SegmentReplicationSourceService segmentReplicationSourceService;
     private OngoingSegmentReplications ongoingSegmentReplications;
     private IndexShard mockIndexShard;
+    private IndexService mockIndexService;
     private IndicesService mockIndicesService;
 
     @Override
@@ -72,9 +77,11 @@ public class SegmentReplicationSourceServiceTests extends OpenSearchTestCase {
         mockIndexShard = CopyStateTests.createMockIndexShard();
         ShardId testShardId = mockIndexShard.shardId();
         mockIndicesService = mock(IndicesService.class);
-        IndexService mockIndexService = mock(IndexService.class);
+        mockIndexService = mock(IndexService.class);
         when(mockIndicesService.iterator()).thenReturn(List.of(mockIndexService).iterator());
+        when(mockIndicesService.indexService(testShardId.getIndex())).thenReturn(mockIndexService);
         when(mockIndicesService.indexServiceSafe(testShardId.getIndex())).thenReturn(mockIndexService);
+        when(mockIndexService.getShardOrNull(testShardId.id())).thenReturn(mockIndexShard);
         when(mockIndexService.getShard(testShardId.id())).thenReturn(mockIndexShard);
         when(mockIndexService.iterator()).thenReturn(List.of(mockIndexShard).iterator());
         final IndexSettings indexSettings = IndexSettingsModule.newIndexSettings(
@@ -242,6 +249,80 @@ public class SegmentReplicationSourceServiceTests extends OpenSearchTestCase {
         });
     }
 
+    public void testGetEligibleCopiesOmitsShardWhenEligibilityIsUnavailable() {
+        when(mockIndexShard.getEligibleAllocationIds()).thenReturn(Collections.emptySet());
+        executeGetEligibleCopies(new ActionListener<>() {
+            @Override
+            public void onResponse(GetEligibleCopiesResponse response) {
+                assertFalse(response.getEligibleByShard().containsKey(mockIndexShard.shardId()));
+            }
+
+            @Override
+            public void onFailure(Exception e) {
+                fail("unexpected exception: " + e);
+            }
+        });
+    }
+
+    public void testGetEligibleCopiesExecutesInlineUpToMaxBatchAndRejectsOversized() throws Exception {
+        final Set<String> expectedAllocations = Set.of("primary-alloc", "replica-alloc");
+        final String callerThreadName = Thread.currentThread().getName();
+        final AtomicReference<String> handlerThreadName = new AtomicReference<>();
+        when(mockIndexShard.getEligibleAllocationIds()).thenAnswer(inv -> {
+            handlerThreadName.set(Thread.currentThread().getName());
+            return expectedAllocations;
+        });
+
+        // 1. Exact boundary (<= MAX_SHARDS_PER_ELIGIBLE_REQUEST = 256) executes inline on caller (SAME).
+        final int maxBatchSize = SegmentReplicationSourceService.MAX_SHARDS_PER_ELIGIBLE_REQUEST;
+        final List<ShardId> maxBatch = new ArrayList<>(maxBatchSize);
+        maxBatch.add(mockIndexShard.shardId());
+        for (int i = 1; i < maxBatchSize; i++) {
+            maxBatch.add(new ShardId(mockIndexShard.shardId().getIndex(), mockIndexShard.shardId().id() + i));
+        }
+        final GetEligibleCopiesResponse inlineResp = sendGetEligibleCopies(maxBatch);
+        assertEquals(expectedAllocations, inlineResp.getEligibleByShard().get(mockIndexShard.shardId()));
+        assertEquals(1, inlineResp.getEligibleByShard().size());
+        assertEquals(callerThreadName, handlerThreadName.get());
+
+        // 2. Oversized batch (> 256 shards) is rejected immediately with IllegalArgumentException.
+        final List<ShardId> oversizedBatch = new ArrayList<>(maxBatch);
+        oversizedBatch.add(new ShardId(mockIndexShard.shardId().getIndex(), mockIndexShard.shardId().id() + maxBatchSize));
+        final IllegalArgumentException ex = expectThrows(IllegalArgumentException.class, () -> sendGetEligibleCopies(oversizedBatch));
+        assertTrue(ex.getMessage().contains("exceeding maximum [" + maxBatchSize + "]"));
+    }
+
+    private GetEligibleCopiesResponse sendGetEligibleCopies(List<ShardId> batch) {
+        final PlainActionFuture<GetEligibleCopiesResponse> future = new PlainActionFuture<>();
+        transportService.sendRequest(
+            localNode,
+            SegmentReplicationSourceService.Actions.GET_ELIGIBLE_COPIES,
+            new GetEligibleCopiesRequest(batch),
+            new TransportResponseHandler<GetEligibleCopiesResponse>() {
+                @Override
+                public void handleResponse(GetEligibleCopiesResponse response) {
+                    future.onResponse(response);
+                }
+
+                @Override
+                public void handleException(TransportException e) {
+                    future.onFailure(e);
+                }
+
+                @Override
+                public String executor() {
+                    return ThreadPool.Names.SAME;
+                }
+
+                @Override
+                public GetEligibleCopiesResponse read(StreamInput in) throws IOException {
+                    return new GetEligibleCopiesResponse(in);
+                }
+            }
+        );
+        return future.actionGet();
+    }
+
     public void testCheckpointInfo() {
         executeGetCheckpointInfo(new ActionListener<>() {
             @Override
@@ -290,6 +371,35 @@ public class SegmentReplicationSourceServiceTests extends OpenSearchTestCase {
                 @Override
                 public CheckpointInfoResponse read(StreamInput in) throws IOException {
                     return new CheckpointInfoResponse(in);
+                }
+            }
+        );
+    }
+
+    private void executeGetEligibleCopies(ActionListener<GetEligibleCopiesResponse> listener) {
+        transportService.sendRequest(
+            localNode,
+            SegmentReplicationSourceService.Actions.GET_ELIGIBLE_COPIES,
+            new GetEligibleCopiesRequest(List.of(mockIndexShard.shardId())),
+            new TransportResponseHandler<GetEligibleCopiesResponse>() {
+                @Override
+                public void handleResponse(GetEligibleCopiesResponse response) {
+                    listener.onResponse(response);
+                }
+
+                @Override
+                public void handleException(TransportException e) {
+                    listener.onFailure(e);
+                }
+
+                @Override
+                public String executor() {
+                    return ThreadPool.Names.SAME;
+                }
+
+                @Override
+                public GetEligibleCopiesResponse read(StreamInput in) throws IOException {
+                    return new GetEligibleCopiesResponse(in);
                 }
             }
         );
